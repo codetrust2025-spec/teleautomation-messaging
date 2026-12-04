@@ -24,7 +24,7 @@ name: teleautomation-production
 # approved production release. The source checkout must still be verified at
 # this exact commit before any build.
 x-release-shas:
-  operations: &operations-release 7f25ee6ceda22374019eef5e68b75ff7e52ab737
+  operations: &operations-release a5f681d54a26110ca6349a314a436b595c815091
 
 x-capped-logs: &capped
   driver: json-file
@@ -259,6 +259,7 @@ services:
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-}
       OLLAMA_REASONING_MODEL: ${OLLAMA_REASONING_MODEL:-}
       AI_INTERVIEW_AUTO_BOOKING_ENABLED: ${AI_INTERVIEW_AUTO_BOOKING_ENABLED:-}
+      AI_OFFER_AUTO_SELECT_ENABLED: ${AI_OFFER_AUTO_SELECT_ENABLED:-}
       AI_INTERVIEW_DEFAULT_TIMEZONE: ${AI_INTERVIEW_DEFAULT_TIMEZONE:-}
       AI_INTERVIEW_DEFAULT_TIMEZONE_DOMAINS: ${AI_INTERVIEW_DEFAULT_TIMEZONE_DOMAINS:-}
       AI_JOB_TIMEOUT: ${AI_JOB_TIMEOUT:-}
