@@ -42,6 +42,7 @@ from core.ai_smart_reply_store import (
     record_ai_reply,
     update_lead_state,
 )
+from core.crm_store import AutomatedReplyOptOut, automated_reply_opted_out
 from core.karthik.thread_intent import (
     INTENT_DEV_COLLAB,
     INTENT_INTERVIEW,
@@ -198,6 +199,8 @@ async def _maybe_send_off_hours_reply(
         send_res = await dispatch_lead_reply(
             slot, user_id, reply_text, sent_by="ai",
         )
+    except AutomatedReplyOptOut:
+        return {"ok": False, "reason": "user_opt_out"}
     except Exception as e:
         logger.warning("ai_smart_reply off-hours send %s %s: %s", slot, user_id, e)
         return {"ok": False, "reason": "send_failed", "error": str(e)}
@@ -266,6 +269,9 @@ async def maybe_schedule_ai_reply(
       - auto: enqueue AI_AUTO_REPLY for background worker execution
     """
     try:
+        if automated_reply_opted_out(slot, user_id):
+            _skip_schedule(slot, int(user_id), "user_opt_out")
+            return
         if not is_enabled():
             _skip_schedule(slot, int(user_id), "ai_disabled")
             return
@@ -6109,6 +6115,9 @@ async def generate_and_send(
     the spam/converted/not_interested status check still apply — those are
     intentional and never overridden.
     """
+    if automated_reply_opted_out(slot, user_id):
+        return {"ok": False, "reason": "user_opt_out"}
+
     if not is_enabled():
         return {"ok": False, "reason": "ai_disabled"}
 
@@ -6433,6 +6442,8 @@ async def generate_and_send(
                 slot, int(user_id), reply_text, sent_by="ai",
             )
             break
+        except AutomatedReplyOptOut:
+            return {"ok": False, "reason": "user_opt_out"}
         except Exception as e:
             last_err = e
             if "database is locked" not in str(e).lower() or attempt >= 5:
