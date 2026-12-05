@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import re
 import time
 from datetime import datetime, timezone
 
 from core import broadcast
 from core.config import ACCOUNTS
-from core.crm_store import CRM_INACTIVE_STATUSES, CRM_STATUSES, get_lead, list_leads, upsert_lead
+from core.crm_store import (
+    CRM_INACTIVE_STATUSES,
+    CRM_STATUSES,
+    get_lead,
+    list_leads,
+    record_automated_reply_opt_out,
+    upsert_lead,
+)
 from core.dm_store import load_inbox
 from core.stats_reset import get_effective_cutoff
 
@@ -369,6 +377,25 @@ async def broadcast_crm_update(slot: str, user_id: int, lead: dict) -> None:
         "conversation": conv_row,
         "crm": build_crm_payload(),
     })
+
+
+_AUTOMATED_REPLY_OPT_OUT_COMMANDS = frozenset({
+    "stop", "/stop", "unsubscribe", "opt out", "cancel messages", "stop bot",
+    "stop this bot", "stop the bot", "turn off this bot", "turn off the bot",
+    "turn off bot", "stop auto reply", "stop auto replies", "no bot",
+    "disable bot", "no more messages",
+})
+_STOP_MESSAGING = re.compile(
+    r"^(?:please[ ,]+)?(?:stop (?:messaging|contacting|texting) me|"
+    r"(?:do not|don['’]t) (?:message|contact|text) me|(?:please )?unsubscribe me)"
+    r"(?:[ ,.]+(?:please|thanks|thank you))?[.!]*$"
+)
+
+
+def capture_automated_reply_opt_out(text: str, *user_ids: int, channel: str) -> None:
+    command = " ".join(text.casefold().split()).rstrip(".!?")
+    if command in _AUTOMATED_REPLY_OPT_OUT_COMMANDS or _STOP_MESSAGING.fullmatch(command):
+        record_automated_reply_opt_out(*user_ids, channel=channel)
 
 
 def touch_from_message(
