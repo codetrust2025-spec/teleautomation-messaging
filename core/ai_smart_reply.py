@@ -42,7 +42,12 @@ from core.ai_smart_reply_store import (
     record_ai_reply,
     update_lead_state,
 )
-from core.crm_store import AutomatedReplyOptOut, automated_reply_opted_out
+from core.crm_store import (
+    AutomatedReplyOptOut,
+    CareerConsultationManualOnly,
+    automated_reply_opted_out,
+    has_career_consultation_request,
+)
 from core.karthik.thread_intent import (
     INTENT_DEV_COLLAB,
     INTENT_INTERVIEW,
@@ -201,6 +206,8 @@ async def _maybe_send_off_hours_reply(
         )
     except AutomatedReplyOptOut:
         return {"ok": False, "reason": "user_opt_out"}
+    except CareerConsultationManualOnly:
+        return {"ok": False, "reason": "career_consultation"}
     except Exception as e:
         logger.warning("ai_smart_reply off-hours send %s %s: %s", slot, user_id, e)
         return {"ok": False, "reason": "send_failed", "error": str(e)}
@@ -271,6 +278,9 @@ async def maybe_schedule_ai_reply(
     try:
         if automated_reply_opted_out(slot, user_id):
             _skip_schedule(slot, int(user_id), "user_opt_out")
+            return
+        if has_career_consultation_request(slot, user_id):
+            _skip_schedule(slot, int(user_id), "career_consultation")
             return
         if not is_enabled():
             _skip_schedule(slot, int(user_id), "ai_disabled")
@@ -6117,6 +6127,8 @@ async def generate_and_send(
     """
     if automated_reply_opted_out(slot, user_id):
         return {"ok": False, "reason": "user_opt_out"}
+    if has_career_consultation_request(slot, user_id):
+        return {"ok": False, "reason": "career_consultation"}
 
     if not is_enabled():
         return {"ok": False, "reason": "ai_disabled"}
@@ -6444,6 +6456,8 @@ async def generate_and_send(
             break
         except AutomatedReplyOptOut:
             return {"ok": False, "reason": "user_opt_out"}
+        except CareerConsultationManualOnly:
+            return {"ok": False, "reason": "career_consultation"}
         except Exception as e:
             last_err = e
             if "database is locked" not in str(e).lower() or attempt >= 5:
@@ -6593,6 +6607,9 @@ async def generate_suggestion(
     `last_user_message_id` so the operator can't accidentally generate
     a fresh draft for the same message twice in a row.
     """
+    if has_career_consultation_request(slot, user_id):
+        return {"ok": False, "reason": "career_consultation"}
+
     if not is_enabled():
         return {"ok": False, "reason": "ai_disabled"}
 

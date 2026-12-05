@@ -6,6 +6,7 @@ import json
 import os
 from datetime import datetime, timezone
 from threading import RLock
+from uuid import uuid4
 
 from core.config import DATA_DIR
 
@@ -196,10 +197,97 @@ def automated_reply_opted_out(slot: str, user_id: int) -> bool:
     return bool(link and str(phone_to_synthetic_user_id(link["phone_e164"])) in opt_outs)
 
 
+class CareerConsultationManualOnly(RuntimeError):
+    """The consultation is routed outside the legacy Smart Reply workflow."""
+
+
 class AutomatedReplyOptOut(RuntimeError):
     """The candidate has withdrawn permission for automated replies."""
 
 
 def assert_automated_reply_allowed(slot: str, user_id: int, sent_by: str) -> None:
-    if sent_by == "ai" and automated_reply_opted_out(slot, user_id):
+    if sent_by != "ai":
+        return
+    if automated_reply_opted_out(slot, user_id):
         raise AutomatedReplyOptOut("Candidate opted out of automated replies")
+    if has_career_consultation_request(slot, user_id):
+        raise CareerConsultationManualOnly("Career consultation requires manual handling")
+
+
+def _contact_identities(slot: str, user_id: int) -> set[int]:
+    from core.contact_link_store import get_by_telegram
+    from core.whatsapp_identity import phone_to_synthetic_user_id
+
+    identities = {int(user_id)}
+    if user_id > 0:
+        link = get_by_telegram(slot, user_id)
+        if link:
+            identities.add(phone_to_synthetic_user_id(link["phone_e164"]))
+    return identities
+
+
+def has_career_consultation_request(slot: str, user_id: int) -> bool:
+    requests = _load(strict=True).get("career_consultation_requests", {})
+    if not requests:
+        return False
+    identities = _contact_identities(slot, user_id)
+    return any(identities.intersection(record["contact_ids"]) for record in requests.values())
+
+
+def record_career_consultation_request(
+    identities: set[int],
+    *,
+    channel: str,
+    source: str,
+    source_code: str,
+    target_role: str,
+    timeline: str,
+    qualified: bool,
+) -> None:
+    with _lock:
+        data = _load(strict=True)
+        opt_outs = data.get("automated_reply_opt_outs", {})
+        if any(str(user_id) in opt_outs for user_id in identities):
+            return
+        requests = data.setdefault("career_consultation_requests", {})
+        matches = sorted(
+            ((key, record) for key, record in requests.items()
+             if identities.intersection(record["contact_ids"])),
+            key=lambda match: match[1]["consented_at"],
+        )
+        if matches:
+            key, record = matches[0]
+            if len(matches) == 1 and identities.issubset(record["contact_ids"]):
+                if record.get("qualified_at") or not qualified:
+                    return
+            for other_key, other in matches[1:]:
+                identities = identities.union(other["contact_ids"])
+                if other.get("qualified_at") and (
+                    not record.get("qualified_at") or other["qualified_at"] < record["qualified_at"]
+                ):
+                    for field in ("qualified_at", "target_role", "timeline"):
+                        record[field] = other[field]
+                del requests[other_key]
+            record["contact_ids"] = sorted(identities.union(record["contact_ids"]))
+        else:
+            key = uuid4().hex
+            record = {
+                "contact_ids": sorted(identities),
+                "source": source,
+                "source_code": source_code,
+                "consent_channel": channel,
+                "consent_notice_version": 1,
+                "consented_at": _now_iso(),
+            }
+        if qualified and not record.get("qualified_at"):
+            record.update(qualified_at=_now_iso(), target_role=target_role, timeline=timeline)
+        requests[key] = record
+        _save(data)
+
+
+def career_consultation_reporting_records() -> list[dict]:
+    """Return only the data used for aggregate acquisition reporting."""
+    return [
+        {key: record.get(key) for key in ("source", "consented_at", "qualified_at")}
+        for record in _load(strict=True).get("career_consultation_requests", {}).values()
+    ]
