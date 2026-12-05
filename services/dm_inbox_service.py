@@ -527,6 +527,7 @@ async def _sync_conversation_with_client(
     collected.reverse()
     created_records: list[dict] = []
     from core.dm_media import message_media_meta
+    from services.crm_service import capture_automated_reply_opt_out
 
     for msg in collected:
         media_meta = message_media_meta(msg)
@@ -534,6 +535,8 @@ async def _sync_conversation_with_client(
         if not text and not media_meta:
             continue
         direction = "out" if bool(getattr(msg, "out", False)) else "in"
+        if direction == "in" and getattr(msg, "message", None):
+            capture_automated_reply_opt_out(text, meta["user_id"], channel="telegram")
         status = "delivered" if direction == "out" else "received"
         _conv, record, created = append_message(
             slot,

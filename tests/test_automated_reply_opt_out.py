@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from telethon.tl.types import User
 
-from core import ai_smart_reply, contact_link_store, crm_store
+from core import ai_smart_reply, contact_link_store, crm_store, dm_store
 from services import dm_inbox_service, whatsapp_inbox_service, whatsapp_send_service
 from services.whatsapp_bsp import InboundWaMessage
 from services.whatsapp_dispatch import dispatch_lead_reply
@@ -21,6 +21,7 @@ PHONE = "919000000001"
 def isolated_stores(monkeypatch, tmp_path):
     monkeypatch.setattr(crm_store, "_CRM_FILE", str(tmp_path / "crm.json"))
     monkeypatch.setattr(contact_link_store, "_LINKS_FILE", str(tmp_path / "links.json"))
+    monkeypatch.setattr(dm_store, "STATE_DIR", str(tmp_path / "inbox"))
 
 
 def test_telegram_inbound_opt_out_blocks_queued_and_forced_reply(monkeypatch):
@@ -50,7 +51,9 @@ def test_whatsapp_inbound_opt_out_blocks_provider_and_survives_link_and_deletion
     monkeypatch.setattr(whatsapp_inbox_service, "is_whatsapp_enabled", lambda: True)
     monkeypatch.setattr(whatsapp_inbox_service, "_default_slot", lambda: SLOT)
     monkeypatch.setattr(whatsapp_inbox_service, "ACCOUNTS", {SLOT})
-    monkeypatch.setattr(whatsapp_inbox_service, "append_message", Mock(return_value=({}, {}, False)))
+    monkeypatch.setattr(whatsapp_inbox_service, "_broadcast_inbox", AsyncMock())
+    monkeypatch.setattr("services.block_service.ensure_blocked_lead_status", Mock())
+    monkeypatch.setattr("services.crm_service.enrich_conversation", lambda slot, conversation: conversation)
     monkeypatch.setattr(whatsapp_send_service, "is_whatsapp_enabled", lambda: True)
     monkeypatch.setattr(whatsapp_send_service, "ACCOUNTS", {SLOT})
     monkeypatch.setattr(whatsapp_send_service, "_within_24h_window", lambda *args: True)
@@ -60,6 +63,7 @@ def test_whatsapp_inbound_opt_out_blocks_provider_and_survives_link_and_deletion
     async def scenario():
         message = InboundWaMessage(PHONE, "test-opt-out", "Please stop messaging me!", None, "")
         first = await whatsapp_inbox_service.handle_inbound_message(message)
+        assert first["ok"] and first["wa_only"]
         before = json.loads(Path(crm_store._CRM_FILE).read_text(encoding="utf-8"))
         assert (await whatsapp_inbox_service.handle_inbound_message(message))["duplicate"]
         after = json.loads(Path(crm_store._CRM_FILE).read_text(encoding="utf-8"))
@@ -105,3 +109,17 @@ def test_unrelated_text_does_not_opt_out():
 
     capture_automated_reply_opt_out("Can you tell me when to stop?", CANDIDATE, channel="telegram")
     assert not crm_store.automated_reply_opted_out(SLOT, CANDIDATE)
+
+
+def test_telegram_history_sync_captures_candidate_opt_out(monkeypatch):
+    monkeypatch.setattr("services.block_service.assert_not_blocked", Mock())
+    candidate = User(id=CANDIDATE, first_name="Candidate")
+
+    async def messages(entity, **kwargs):
+        yield SimpleNamespace(id=8, message="STOP", out=False, date=None, media=None)
+
+    client = SimpleNamespace(get_entity=AsyncMock(return_value=candidate), iter_messages=messages)
+    asyncio.run(dm_inbox_service._sync_conversation_with_client(
+        client, SLOT, CANDIDATE, touch_crm=False,
+    ))
+    assert crm_store.automated_reply_opted_out(SLOT, CANDIDATE)
