@@ -150,6 +150,10 @@ async def _handle_dm_event(
         from services.crm_service import capture_automated_reply_opt_out
 
         capture_automated_reply_opt_out(text, meta["user_id"], channel="telegram")
+        if not media_meta:
+            from services.career_consultation_intake import capture_request
+
+            capture_request(slot, meta["user_id"], text, channel="telegram")
 
     status = "received" if direction == "in" else "sent"
     conv, record, created = append_message(
