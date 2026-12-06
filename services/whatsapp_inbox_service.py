@@ -125,9 +125,12 @@ async def handle_inbound_message(msg: InboundWaMessage) -> dict:
     from services.crm_service import capture_automated_reply_opt_out
 
     if msg.message_type == "text":
+        from services.career_consultation_intake import capture_request
+
         capture_automated_reply_opt_out(
             msg.text or "", user_id, phone_to_synthetic_user_id(phone), channel="whatsapp", slot=slot,
         )
+        capture_request(slot, user_id, msg.text or "", channel="whatsapp", phone=phone)
 
     if not wa_only:
         link_phone(slot, user_id, phone, linked_by="auto", profile_name=msg.profile_name)

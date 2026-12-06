@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import os
 import re
 import time
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from core import broadcast
 from core.config import ACCOUNTS
 from core.crm_store import (
     CRM_INACTIVE_STATUSES,
     CRM_STATUSES,
+    career_consultation_reporting_records,
     get_lead,
     list_leads,
     record_automated_reply_opt_in,
@@ -254,7 +257,35 @@ def compute_crm_stats() -> dict:
         "blocked_users": blocked_users,
         "active_leads": active_leads,
         "by_status": by_status,
+        "career_consultation": _career_consultation_stats(),
         "total_leads": sum(by_status.values()),
+    }
+
+
+def _career_consultation_stats() -> dict | None:
+    records = career_consultation_reporting_records()
+    if not records and not (os.getenv("CAREER_CONSULTATION_SOURCE_CODES") or "").strip():
+        return None
+    india = ZoneInfo("Asia/Kolkata")
+    today = datetime.now(india).date()
+    month_start = today.replace(day=1)
+    by_source = {
+        source: {"new_today": 0, "qualified_this_month": 0}
+        for source in ("telegram", "whatsapp", "referral")
+    }
+    for record in records:
+        counts = by_source[record["source"]]
+        started = datetime.fromisoformat(record["consented_at"]).astimezone(india).date()
+        if started == today:
+            counts["new_today"] += 1
+        if record["qualified_at"]:
+            qualified = datetime.fromisoformat(record["qualified_at"]).astimezone(india).date()
+            if month_start <= qualified <= today:
+                counts["qualified_this_month"] += 1
+    return {
+        "new_today": sum(counts["new_today"] for counts in by_source.values()),
+        "qualified_this_month": sum(counts["qualified_this_month"] for counts in by_source.values()),
+        "by_source": by_source,
     }
 
 

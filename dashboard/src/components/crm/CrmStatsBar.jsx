@@ -8,6 +8,12 @@ export function CrmStatsBar({ stats, dueCount, alertCounts = null, compact = fal
       <MetricBlock variant="inline" label="Leads today" value={stats.leads_today ?? 0} />
       <MetricBlock variant="inline" label="Replied" value={stats.replied_users ?? 0} />
       <MetricBlock variant="inline" label="Converted" value={stats.converted_users ?? 0} tone="success" />
+      {stats.career_consultation && (
+        <>
+          <MetricBlock variant="inline" label="Consultation enquiries today" value={stats.career_consultation.new_today} />
+          <MetricBlock variant="inline" label="Qualified enquiries this month" value={stats.career_consultation.qualified_this_month} />
+        </>
+      )}
       {(stats.blocked_users ?? stats.spam_users ?? 0) > 0 && (
         <MetricBlock variant="inline" label="Blocked" value={stats.blocked_users ?? stats.spam_users} tone="danger" />
       )}
