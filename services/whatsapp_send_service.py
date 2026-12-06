@@ -8,7 +8,8 @@ from typing import Any
 
 from core.config import ACCOUNTS, is_whatsapp_enabled
 from core.contact_link_store import get_by_phone, get_by_telegram, link_phone
-from core.crm_store import assert_automated_reply_allowed
+from core.crm_store import assert_automated_reply_allowed, assert_career_delivery_allowed
+from core.whatsapp_identity import phone_to_synthetic_user_id
 from core.dm_store import append_message, load_inbox
 from core.phone_utils import normalize_phone
 from core.whatsapp_templates import get_template
@@ -121,6 +122,8 @@ async def send_text(
         return {"ok": False, "error": "WhatsApp BSP not configured"}
 
     assert_automated_reply_allowed(slot, user_id, sent_by)
+    if sent_by == "career_consultation":
+        assert_career_delivery_allowed(slot, user_id, "whatsapp", phone_key=phone_to_synthetic_user_id(phone))
     result = await client.send_text(phone, text)
     if not result.get("ok"):
         return result

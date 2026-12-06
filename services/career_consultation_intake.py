@@ -70,6 +70,9 @@ def capture_request(
     record_career_consultation_request(
         identities,
         channel=channel,
+        slot=slot,
+        recipient_id=user_id,
+        recipient_phone_key=phone_to_synthetic_user_id(phone) if phone else None,
         source=source,
         source_code=code,
         target_role=role if qualified else "",

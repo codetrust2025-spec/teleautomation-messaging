@@ -172,6 +172,8 @@ services:
       FORWARD_REST_MIN_SECONDS: ${FORWARD_REST_MIN_SECONDS:-}
       WHATSAPP_DEFAULT_SLOT: ${WHATSAPP_DEFAULT_SLOT:-}
       CAREER_CONSULTATION_SOURCE_CODES: ${CAREER_CONSULTATION_SOURCE_CODES:-}
+      CAREER_FUNNEL_ENABLED: ${CAREER_FUNNEL_ENABLED:-false}
+      CAREER_AUTOMATED_FOLLOWUPS: ${CAREER_AUTOMATED_FOLLOWUPS:-false}
       WHATSAPP_MEDIA_ACCESS_TOKEN: ${WHATSAPP_MEDIA_ACCESS_TOKEN:-}
       PUBLIC_CALL_BASE_URL: ${PUBLIC_CALL_BASE_URL:-https://marketing.teleautomation.online}
       DASHBOARD_PUBLIC_URL: https://marketing.teleautomation.online
@@ -203,6 +205,9 @@ services:
         VITE_MARKETING_PUBLIC_URL: https://marketing.teleautomation.online
     restart: unless-stopped
     environment:
+      CAREER_FUNNEL_ENABLED: ${CAREER_FUNNEL_ENABLED:-false}
+      CAREER_BOOKING_SECRET: ${CAREER_BOOKING_SECRET:-}
+      CAREER_APPROVED_OFFERS: ${CAREER_APPROVED_OFFERS:-}
       SERVICE_NAME: teleautomation-operations
       DATABASE_URL: ${OPERATIONS_DATABASE_URL:?}
       OPERATIONS_DATA_DIR: /var/lib/teleautomation-operations
