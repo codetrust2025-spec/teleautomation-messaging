@@ -118,6 +118,8 @@ def _sender_display_name(sent_by: str | None, *, operator_name: str | None = Non
     sb = (sent_by or "").strip().lower()
     if sb == "ai":
         return "AI"
+    if sb == "career_consultation":
+        return "Consultation reminders"
     if sb in ("native", "telegram", "telegram_app"):
         name = (operator_name or "").strip()
         return name if name else "Telegram"

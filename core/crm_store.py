@@ -297,6 +297,9 @@ def record_career_consultation_request(
     timeline: str,
     qualified: bool,
     consent_message: bool = True,
+    slot: str = "",
+    recipient_id: int | None = None,
+    recipient_phone_key: int | None = None,
 ) -> str | None:
     """Record a consented request. A fresh consent message is also a fresh opt-in; a
     follow-up answer (consent_message=False) only completes an existing request."""
@@ -315,7 +318,7 @@ def record_career_consultation_request(
         matches = _matches(requests, identities)
         if matches:
             key, record = matches[0]
-            if len(matches) == 1 and identities.issubset(record["contact_ids"]):
+            if len(matches) == 1 and identities.issubset(record["contact_ids"]) and record.get("recipient_id"):
                 if record.get("qualified_at") or not qualified:
                     if opted_out:
                         _save(data)
@@ -343,6 +346,8 @@ def record_career_consultation_request(
                 "consent_notice_version": CONSENT_NOTICE_VERSION,
                 "consented_at": _now_iso(),
             }
+        if slot and recipient_id and channel == record.get("consent_channel") and not record.get("recipient_id"):
+            record.update(recipient_slot=slot, recipient_id=recipient_id, recipient_phone_key=recipient_phone_key)
         if qualified and not record.get("qualified_at"):
             record.update(qualified_at=_now_iso(), target_role=target_role, timeline=timeline)
         requests[key] = record
@@ -407,3 +412,64 @@ def career_consultation_reporting_records() -> list[dict]:
         for record in _load(strict=True).get("career_consultation_requests", {}).values()
         if not record.get("merged_into")
     ]
+
+
+def career_dispatch_records() -> list[dict]:
+    data = _load(strict=True)
+    withdrawn_ids = data.get("automated_reply_opt_outs", {})
+    return [
+        {"id": key, **record, "withdrawn": bool(record.get("erase_requested_at"))
+         or any(str(uid) in withdrawn_ids for uid in record["contact_ids"])}
+        for key, record in data.get("career_consultation_requests", {}).items()
+    ]
+
+
+def update_career_dispatch(lead_id: str, **fields) -> bool:
+    with _lock:
+        data = _load(strict=True)
+        record = data.get("career_consultation_requests", {}).get(lead_id)
+        if not record:
+            return False
+        if fields.get("delivery_claim") and (
+            record.get("delivery_claim") or any(
+                str(uid) in data.get("automated_reply_opt_outs", {}) for uid in record["contact_ids"]
+            )
+        ):
+            return False
+        record.update(fields)
+        _save(data)
+        return True
+
+
+def update_career_dispatch_many(updates: dict[str, dict]) -> int:
+    """Apply many dispatcher bookkeeping updates in one write."""
+    if not updates:
+        return 0
+    with _lock:
+        data = _load(strict=True)
+        requests = data.get("career_consultation_requests", {})
+        applied = 0
+        for lead_id, fields in updates.items():
+            record = requests.get(lead_id)
+            if record is not None:
+                record.update(fields)
+                applied += 1
+        if applied:
+            _save(data)
+        return applied
+
+
+def assert_career_delivery_allowed(slot: str, user_id: int, channel: str, *, phone_key: int | None = None) -> None:
+    from core.block_store import is_blocked
+
+    if is_blocked(slot, user_id) or automated_reply_opted_out(slot, user_id):
+        raise AutomatedReplyOptOut("Career consultation contact is unavailable")
+    if any(
+        record.get("recipient_slot") == slot and record.get("recipient_id") == user_id
+        and record.get("consent_channel") == channel and record.get("delivery_claim")
+        and not record["withdrawn"] and (channel != "whatsapp" or
+            (phone_key is not None and record.get("recipient_phone_key") == phone_key))
+        for record in career_dispatch_records()
+    ):
+        return
+    raise AutomatedReplyOptOut("No matching consent and delivery claim")

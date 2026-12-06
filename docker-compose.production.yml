@@ -24,7 +24,7 @@ name: teleautomation-production
 # approved production release. The source checkout must still be verified at
 # this exact commit before any build.
 x-release-shas:
-  operations: &operations-release 8a4925eb3a98b64b75cacf98016e6c8ea57b530a
+  operations: &operations-release a31da9d3b361350b8b3e7873db7d9e405424cd62
 
 x-capped-logs: &capped
   driver: json-file
@@ -174,6 +174,8 @@ services:
       CAREER_CONSULTATION_SOURCE_CODES: ${CAREER_CONSULTATION_SOURCE_CODES:-}
       CAREER_PRIVACY_NOTICE_URL: ${CAREER_PRIVACY_NOTICE_URL:-}
       CAREER_RETENTION_DAYS: ${CAREER_RETENTION_DAYS:-180}
+      CAREER_FUNNEL_ENABLED: ${CAREER_FUNNEL_ENABLED:-false}
+      CAREER_AUTOMATED_FOLLOWUPS: ${CAREER_AUTOMATED_FOLLOWUPS:-false}
       WHATSAPP_MEDIA_ACCESS_TOKEN: ${WHATSAPP_MEDIA_ACCESS_TOKEN:-}
       PUBLIC_CALL_BASE_URL: ${PUBLIC_CALL_BASE_URL:-https://marketing.teleautomation.online}
       DASHBOARD_PUBLIC_URL: https://marketing.teleautomation.online
@@ -205,6 +207,16 @@ services:
         VITE_MARKETING_PUBLIC_URL: https://marketing.teleautomation.online
     restart: unless-stopped
     environment:
+      CAREER_FUNNEL_ENABLED: ${CAREER_FUNNEL_ENABLED:-false}
+      CAREER_BOOKING_SECRET: ${CAREER_BOOKING_SECRET:-}
+      CAREER_APPROVED_OFFERS: ${CAREER_APPROVED_OFFERS:-}
+      CAREER_QUOTE_VALID_DAYS: ${CAREER_QUOTE_VALID_DAYS:-7}
+      CAREER_MONTHLY_TARGET_MINOR: ${CAREER_MONTHLY_TARGET_MINOR:-50000000}
+      CAREER_RETENTION_DAYS: ${CAREER_RETENTION_DAYS:-180}
+      CAREER_PAID_RETENTION_DAYS: ${CAREER_PAID_RETENTION_DAYS:-2920}
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
+      RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
       SERVICE_NAME: teleautomation-operations
       DATABASE_URL: ${OPERATIONS_DATABASE_URL:?}
       OPERATIONS_DATA_DIR: /var/lib/teleautomation-operations

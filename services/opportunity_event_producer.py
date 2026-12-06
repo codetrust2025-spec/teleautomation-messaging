@@ -201,8 +201,14 @@ def dispatch_opportunities_once() -> dict[str, dict]:
 
 
 async def _dispatcher_loop() -> None:
+    from services.career_consultation_dispatch import sync_and_follow_up
+
     while True:
         await asyncio.to_thread(dispatch_opportunities_once)
+        try:
+            await sync_and_follow_up()
+        except Exception as exc:
+            logger.warning("Career consultation dispatch cycle failed: %s", type(exc).__name__)
         await asyncio.sleep(30)
 
 

@@ -16,7 +16,7 @@ from telethon.tl.types import User
 from core import broadcast, telegram_client
 from core.account_info_store import load_account_info
 from core.config import ACCOUNTS
-from core.crm_store import assert_automated_reply_allowed
+from core.crm_store import assert_automated_reply_allowed, assert_career_delivery_allowed
 from core.dm_filter import validate_incoming_dm, validate_outgoing_dm
 from core.dm_store import (
     append_message,
@@ -845,7 +845,7 @@ async def run_dm_send(
     from core.dm_store import _sender_display_name
 
     sb = (sent_by or "manual").strip().lower()
-    if sb not in {"manual", "ai_approved", "ai", "operator"}:
+    if sb not in {"manual", "ai_approved", "ai", "operator", "career_consultation"}:
         sb = "manual"
     display = _sender_display_name(sb, operator_name=operator_name)
     text = (text or "").strip()
@@ -868,6 +868,8 @@ async def run_dm_send(
             if rid > 0:
                 send_kwargs["reply_to"] = rid
         assert_automated_reply_allowed(slot, user_id, sb)
+        if sb == "career_consultation":
+            assert_career_delivery_allowed(slot, user_id, "telegram")
         sent = await client.send_message(entity, text, **send_kwargs)
         username = (getattr(entity, "username", None) or "").strip()
         first = (getattr(entity, "first_name", None) or "").strip()
