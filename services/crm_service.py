@@ -16,6 +16,7 @@ from core.crm_store import (
     career_consultation_reporting_records,
     get_lead,
     list_leads,
+    record_automated_reply_opt_in,
     record_automated_reply_opt_out,
     upsert_lead,
 )
@@ -411,22 +412,52 @@ async def broadcast_crm_update(slot: str, user_id: int, lead: dict) -> None:
 
 
 _AUTOMATED_REPLY_OPT_OUT_COMMANDS = frozenset({
-    "stop", "/stop", "unsubscribe", "opt out", "cancel messages", "stop bot",
+    # English
+    "stop", "/stop", "unsubscribe", "opt out", "optout", "cancel messages", "stop bot",
     "stop this bot", "stop the bot", "turn off this bot", "turn off the bot",
     "turn off bot", "stop auto reply", "stop auto replies", "no bot",
-    "disable bot", "no more messages",
+    "disable bot", "no more messages", "stop messages", "stop all messages",
+    # Hindi (Devanagari and the usual Roman spellings)
+    "बंद करो", "बंद करें", "बंद कीजिए", "रोको", "मैसेज मत करो", "मैसेज मत भेजो",
+    "मुझे मैसेज मत करो", "मुझे मैसेज मत भेजो", "संदेश मत भेजो", "मैसेज बंद करो",
+    "band karo", "band kro", "band kar do", "message mat karo", "msg mat karo",
+    "message mat bhejo", "msg mat bhejo", "mujhe message mat karo", "message band karo",
+    "mat bhejo", "bas karo",
+    # Telugu
+    "ఆపండి", "ఆపు", "మెసేజ్ చేయకండి", "మెసేజ్లు పంపకండి", "మెసేజ్ పంపకండి",
+    "సందేశాలు పంపవద్దు", "సందేశాలు ఆపండి",
+    "apandi", "aapandi", "aapu", "message cheyakandi", "messages pampakandi", "message pampakandi",
+    # Urdu
+    "بند کرو", "میسج مت کرو", "میسج مت بھیجو", "پیغام مت بھیجو", "پیغامات بند کرو",
+    # Tamil
+    "நிறுத்து", "நிறுத்துங்கள்", "மெசேஜ் அனுப்ப வேண்டாம்",
+})
+_AUTOMATED_REPLY_OPT_IN_COMMANDS = frozenset({
+    "start", "unstop", "resume", "resume messages", "start messages", "subscribe", "opt in", "optin",
+    "शुरू करो", "shuru karo", "ప్రారంభించండి", "prarambhinchandi", "شروع کرو",
 })
 _STOP_MESSAGING = re.compile(
     r"^(?:please[ ,]+)?(?:stop (?:messaging|contacting|texting) me|"
     r"(?:do not|don['’]t) (?:message|contact|text) me|(?:please )?unsubscribe me)"
     r"(?:[ ,.]+(?:please|thanks|thank you))?[.!]*$"
 )
+_TRAILING = ".!?।॥؟,"
+_JOINERS = dict.fromkeys(map(ord, "\u200c\u200d\u200b\ufeff"))
 
 
-def capture_automated_reply_opt_out(text: str, *user_ids: int, channel: str) -> None:
-    command = " ".join(text.casefold().split()).rstrip(".!?")
+def _normalise_command(text: str) -> str:
+    return " ".join(text.translate(_JOINERS).casefold().split()).strip(_TRAILING + " ")
+
+
+def capture_automated_reply_opt_out(text: str, *user_ids: int, channel: str, slot: str = "") -> str | None:
+    """Record STOP-type requests (several languages) and START re-subscriptions."""
+    command = _normalise_command(text or "")
     if command in _AUTOMATED_REPLY_OPT_OUT_COMMANDS or _STOP_MESSAGING.fullmatch(command):
         record_automated_reply_opt_out(*user_ids, channel=channel)
+        return "opt_out"
+    if command in _AUTOMATED_REPLY_OPT_IN_COMMANDS and slot:
+        return "opt_in" if record_automated_reply_opt_in(slot, *user_ids, channel=channel) else None
+    return None
 
 
 def touch_from_message(
