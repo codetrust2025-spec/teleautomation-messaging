@@ -8,6 +8,7 @@ from typing import Any
 
 from core.config import ACCOUNTS, is_whatsapp_enabled
 from core.contact_link_store import get_by_phone, get_by_telegram, link_phone
+from core.crm_store import assert_automated_reply_allowed
 from core.dm_store import append_message, load_inbox
 from core.phone_utils import normalize_phone
 from core.whatsapp_templates import get_template
@@ -119,6 +120,7 @@ async def send_text(
     if client is None or not client.configured:
         return {"ok": False, "error": "WhatsApp BSP not configured"}
 
+    assert_automated_reply_allowed(slot, user_id, sent_by)
     result = await client.send_text(phone, text)
     if not result.get("ok"):
         return result
@@ -192,6 +194,7 @@ async def send_template(
     if client is None or not client.configured:
         return {"ok": False, "error": "WhatsApp BSP not configured"}
 
+    assert_automated_reply_allowed(slot, user_id, sent_by)
     bsp_name = str(tpl.get("bsp_name") or template_key)
     result = await client.send_template(phone, bsp_name, params)
     if not result.get("ok"):

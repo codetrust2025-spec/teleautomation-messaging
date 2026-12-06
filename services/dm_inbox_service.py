@@ -16,6 +16,7 @@ from telethon.tl.types import User
 from core import broadcast, telegram_client
 from core.account_info_store import load_account_info
 from core.config import ACCOUNTS
+from core.crm_store import assert_automated_reply_allowed
 from core.dm_filter import validate_incoming_dm, validate_outgoing_dm
 from core.dm_store import (
     append_message,
@@ -144,6 +145,11 @@ async def _handle_dm_event(
         return
     if not text and media_meta:
         text = media_meta["placeholder"]
+
+    if direction == "in":
+        from services.crm_service import capture_automated_reply_opt_out
+
+        capture_automated_reply_opt_out(text, meta["user_id"], channel="telegram", slot=slot)
 
     status = "received" if direction == "in" else "sent"
     conv, record, created = append_message(
@@ -521,6 +527,7 @@ async def _sync_conversation_with_client(
     collected.reverse()
     created_records: list[dict] = []
     from core.dm_media import message_media_meta
+    from services.crm_service import capture_automated_reply_opt_out
 
     for msg in collected:
         media_meta = message_media_meta(msg)
@@ -528,6 +535,8 @@ async def _sync_conversation_with_client(
         if not text and not media_meta:
             continue
         direction = "out" if bool(getattr(msg, "out", False)) else "in"
+        if direction == "in" and getattr(msg, "message", None):
+            capture_automated_reply_opt_out(text, meta["user_id"], channel="telegram", slot=slot)
         status = "delivered" if direction == "out" else "received"
         _conv, record, created = append_message(
             slot,
@@ -854,6 +863,7 @@ async def run_dm_send(
             rid = int(reply_to_message_id)
             if rid > 0:
                 send_kwargs["reply_to"] = rid
+        assert_automated_reply_allowed(slot, user_id, sb)
         sent = await client.send_message(entity, text, **send_kwargs)
         username = (getattr(entity, "username", None) or "").strip()
         first = (getattr(entity, "first_name", None) or "").strip()
@@ -992,6 +1002,7 @@ async def run_dm_send_media(
         if upload_info.get("force_document"):
             send_kwargs["force_document"] = True
         try:
+            assert_automated_reply_allowed(slot, user_id, sb)
             sent = await client.send_file(
                 entity,
                 send_path,
