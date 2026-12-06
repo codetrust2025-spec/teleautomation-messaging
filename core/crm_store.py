@@ -184,6 +184,34 @@ def record_automated_reply_opt_out(*user_ids: int, channel: str) -> None:
             _save(data)
 
 
+def record_automated_reply_opt_in(slot: str, *user_ids: int, channel: str) -> bool:
+    """A candidate who opted out restarts automated messages by sending START.
+
+    The opt-out is removed for every identity of the contact (Telegram id and
+    linked phone) and the re-consent is kept as an audit record."""
+    from core.contact_link_store import get_by_telegram
+    from core.whatsapp_identity import phone_to_synthetic_user_id
+
+    identities = {int(user_id) for user_id in user_ids}
+    for user_id in list(identities):
+        if user_id > 0:
+            link = get_by_telegram(slot, user_id)
+            if link:
+                identities.add(phone_to_synthetic_user_id(link["phone_e164"]))
+    with _lock:
+        data = _load(strict=True)
+        opt_outs = data.get("automated_reply_opt_outs", {})
+        removed = [key for key in map(str, identities) if key in opt_outs]
+        if not removed:
+            return False
+        for key in removed:
+            del opt_outs[key]
+        data.setdefault("automated_reply_opt_ins", {}).update(
+            dict.fromkeys(removed, {"recorded_at": _now_iso(), "channel": channel}))
+        _save(data)
+        return True
+
+
 def automated_reply_opted_out(slot: str, user_id: int) -> bool:
     from core.contact_link_store import get_by_telegram
     from core.whatsapp_identity import phone_to_synthetic_user_id
@@ -226,12 +254,37 @@ def _contact_identities(slot: str, user_id: int) -> set[int]:
     return identities
 
 
+QUALIFIED_ACTIVE_DAYS = 14
+UNQUALIFIED_ACTIVE_DAYS = 2
+CONSENT_NOTICE_VERSION = 2
+
+
+def _active(record: dict, now: datetime | None = None) -> bool:
+    """A request keeps the contact on the consultation track only while it is live."""
+    if record.get("merged_into") or record.get("erase_requested_at"):
+        return False
+    now = now or datetime.now(timezone.utc)
+    consented = datetime.fromisoformat(record["consented_at"])
+    days = QUALIFIED_ACTIVE_DAYS if record.get("qualified_at") else UNQUALIFIED_ACTIVE_DAYS
+    return (now - consented).total_seconds() < days * 86400
+
+
 def has_career_consultation_request(slot: str, user_id: int) -> bool:
+    """Smart Reply stays off for a contact only while its consultation request is live."""
     requests = _load(strict=True).get("career_consultation_requests", {})
     if not requests:
         return False
     identities = _contact_identities(slot, user_id)
-    return any(identities.intersection(record["contact_ids"]) for record in requests.values())
+    return any(identities.intersection(record["contact_ids"]) and _active(record) for record in requests.values())
+
+
+def _matches(requests: dict, identities: set[int]) -> list[tuple[str, dict]]:
+    return sorted(
+        ((key, record) for key, record in requests.items()
+         if not record.get("merged_into") and not record.get("erase_requested_at")
+         and identities.intersection(record["contact_ids"])),
+        key=lambda match: match[1]["consented_at"],
+    )
 
 
 def record_career_consultation_request(
@@ -243,26 +296,33 @@ def record_career_consultation_request(
     target_role: str,
     timeline: str,
     qualified: bool,
+    consent_message: bool = True,
     slot: str = "",
     recipient_id: int | None = None,
     recipient_phone_key: int | None = None,
-) -> None:
+) -> str | None:
+    """Record a consented request. A fresh consent message is also a fresh opt-in; a
+    follow-up answer (consent_message=False) only completes an existing request."""
     with _lock:
         data = _load(strict=True)
         opt_outs = data.get("automated_reply_opt_outs", {})
-        if any(str(user_id) in opt_outs for user_id in identities):
-            return
+        opted_out = [str(user_id) for user_id in identities if str(user_id) in opt_outs]
+        if opted_out:
+            if not consent_message:
+                return None
+            for key in opted_out:
+                del opt_outs[key]
+            data.setdefault("automated_reply_opt_ins", {}).update(
+                dict.fromkeys(opted_out, {"recorded_at": _now_iso(), "channel": channel, "via": "consent"}))
         requests = data.setdefault("career_consultation_requests", {})
-        matches = sorted(
-            ((key, record) for key, record in requests.items()
-             if identities.intersection(record["contact_ids"])),
-            key=lambda match: match[1]["consented_at"],
-        )
+        matches = _matches(requests, identities)
         if matches:
             key, record = matches[0]
             if len(matches) == 1 and identities.issubset(record["contact_ids"]) and record.get("recipient_id"):
                 if record.get("qualified_at") or not qualified:
-                    return
+                    if opted_out:
+                        _save(data)
+                    return key
             for other_key, other in matches[1:]:
                 identities = identities.union(other["contact_ids"])
                 if other.get("qualified_at") and (
@@ -270,8 +330,12 @@ def record_career_consultation_request(
                 ):
                     for field in ("qualified_at", "target_role", "timeline"):
                         record[field] = other[field]
-                del requests[other_key]
+                # Keep a tombstone: Operations may already hold this enquiry and must
+                # learn that it is a duplicate rather than keep counting it.
+                other.update(merged_into=key, merged_at=_now_iso())
             record["contact_ids"] = sorted(identities.union(record["contact_ids"]))
+        elif not consent_message:
+            return None
         else:
             key = uuid4().hex
             record = {
@@ -279,7 +343,7 @@ def record_career_consultation_request(
                 "source": source,
                 "source_code": source_code,
                 "consent_channel": channel,
-                "consent_notice_version": 1,
+                "consent_notice_version": CONSENT_NOTICE_VERSION,
                 "consented_at": _now_iso(),
             }
         if slot and recipient_id and channel == record.get("consent_channel") and not record.get("recipient_id"):
@@ -288,6 +352,57 @@ def record_career_consultation_request(
             record.update(qualified_at=_now_iso(), target_role=target_role, timeline=timeline)
         requests[key] = record
         _save(data)
+        return key
+
+
+def unqualified_request(identities: set[int]) -> dict | None:
+    """The contact's live request that still lacks a role and timeline, if any."""
+    requests = _load(strict=True).get("career_consultation_requests", {})
+    for _key, record in _matches(requests, identities):
+        if not record.get("qualified_at") and (
+            datetime.now(timezone.utc) - datetime.fromisoformat(record["consented_at"])
+        ).days < 7:
+            return record
+    return None
+
+
+def record_career_erasure(identities: set[int], *, channel: str) -> bool:
+    """'Delete my data': stop all automated messages and erase the request's details.
+    The record keeps only its id (so Operations can be told to erase too) and the
+    suppression entry (so the person is never messaged again)."""
+    erased = False
+    with _lock:
+        data = _load(strict=True)
+        now = _now_iso()
+        opt_outs = data.setdefault("automated_reply_opt_outs", {})
+        for user_id in identities:
+            opt_outs.setdefault(str(int(user_id)), {"recorded_at": now, "channel": channel})
+        for record in data.get("career_consultation_requests", {}).values():
+            if identities.intersection(record["contact_ids"]) and not record.get("erase_requested_at"):
+                for field in ("target_role", "timeline", "recipient_slot", "recipient_id", "recipient_phone_key"):
+                    record.pop(field, None)
+                record["erase_requested_at"] = now
+                erased = True
+        _save(data)
+    return erased
+
+
+def purge_career_requests(retention_days: int) -> int:
+    """Drop local consultation records past retention. Operations keeps (and purges)
+    its own copy; the opt-out list is kept so suppression is never forgotten."""
+    cutoff = datetime.now(timezone.utc).timestamp() - max(30, retention_days) * 86400
+    with _lock:
+        data = _load(strict=True)
+        requests = data.get("career_consultation_requests", {})
+        stale = [key for key, record in requests.items()
+                 if datetime.fromisoformat(record["consented_at"]).timestamp() < cutoff
+                 and (record.get("operations_projection") or not record.get("qualified_at")
+                      or record.get("erase_projected_at"))]
+        for key in stale:
+            del requests[key]
+        if stale:
+            _save(data)
+    return len(stale)
 
 
 def career_consultation_reporting_records() -> list[dict]:
@@ -295,6 +410,7 @@ def career_consultation_reporting_records() -> list[dict]:
     return [
         {key: record.get(key) for key in ("source", "consented_at", "qualified_at")}
         for record in _load(strict=True).get("career_consultation_requests", {}).values()
+        if not record.get("merged_into")
     ]
 
 

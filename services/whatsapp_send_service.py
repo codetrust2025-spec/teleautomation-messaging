@@ -197,6 +197,7 @@ async def send_template(
     if client is None or not client.configured:
         return {"ok": False, "error": "WhatsApp BSP not configured"}
 
+    assert_automated_reply_allowed(slot, user_id, sent_by)
     bsp_name = str(tpl.get("bsp_name") or template_key)
     result = await client.send_template(phone, bsp_name, params)
     if not result.get("ok"):

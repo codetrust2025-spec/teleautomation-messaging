@@ -128,7 +128,7 @@ async def handle_inbound_message(msg: InboundWaMessage) -> dict:
         from services.career_consultation_intake import capture_request
 
         capture_automated_reply_opt_out(
-            msg.text or "", user_id, phone_to_synthetic_user_id(phone), channel="whatsapp",
+            msg.text or "", user_id, phone_to_synthetic_user_id(phone), channel="whatsapp", slot=slot,
         )
         capture_request(slot, user_id, msg.text or "", channel="whatsapp", phone=phone)
 

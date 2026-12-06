@@ -123,3 +123,48 @@ def test_telegram_history_sync_captures_candidate_opt_out(monkeypatch):
         client, SLOT, CANDIDATE, touch_crm=False,
     ))
     assert crm_store.automated_reply_opted_out(SLOT, CANDIDATE)
+
+
+@pytest.mark.parametrize("text", [
+    "STOP", "Stop.", "बंद करो", "मैसेज मत भेजो।", "Band karo", "message mat karo!",
+    "ఆపండి", "మెసేజ్‌లు పంపకండి", "బంద్" if False else "apandi", "بند کرو", "நிறுத்து",
+])
+def test_opt_out_is_understood_in_candidates_languages(text):
+    from services.crm_service import capture_automated_reply_opt_out
+
+    assert capture_automated_reply_opt_out(text, CANDIDATE, channel="telegram", slot=SLOT) == "opt_out"
+    assert crm_store.automated_reply_opted_out(SLOT, CANDIDATE)
+
+
+@pytest.mark.parametrize("text", ["stop by tomorrow", "band karo kya ye job", "please don't stop", "start"])
+def test_ordinary_sentences_are_not_opt_outs(text):
+    from services.crm_service import capture_automated_reply_opt_out
+
+    assert capture_automated_reply_opt_out(text, CANDIDATE, channel="telegram", slot=SLOT) is None
+    assert not crm_store.automated_reply_opted_out(SLOT, CANDIDATE)
+
+
+def test_start_restores_automated_messages_for_every_identity_with_an_audit_record():
+    from core.whatsapp_identity import phone_to_synthetic_user_id
+    from services.crm_service import capture_automated_reply_opt_out
+
+    contact_link_store.link_phone(SLOT, CANDIDATE, PHONE, linked_by="auto")
+    phone_key = phone_to_synthetic_user_id(PHONE)
+    capture_automated_reply_opt_out("STOP", phone_key, channel="whatsapp", slot=SLOT)
+    assert crm_store.automated_reply_opted_out(SLOT, CANDIDATE)
+    assert capture_automated_reply_opt_out("START", CANDIDATE, channel="telegram", slot=SLOT) == "opt_in"
+    assert not crm_store.automated_reply_opted_out(SLOT, CANDIDATE)
+    stored = json.loads(Path(crm_store._CRM_FILE).read_text())
+    assert str(phone_key) in stored["automated_reply_opt_ins"]
+
+
+def test_whatsapp_templates_also_respect_opt_out(monkeypatch):
+    monkeypatch.setattr(whatsapp_send_service, "is_whatsapp_enabled", lambda: True)
+    monkeypatch.setattr(whatsapp_send_service, "get_template", lambda name: {"bsp_name": name, "body": "x"})
+    monkeypatch.setattr(whatsapp_send_service, "resolve_phone_for_lead", lambda *a: PHONE)
+    provider = SimpleNamespace(configured=True, send_template=AsyncMock(return_value={"ok": True}))
+    monkeypatch.setattr(whatsapp_send_service, "get_bsp_client", lambda: provider)
+    crm_store.record_automated_reply_opt_out(CANDIDATE, channel="telegram")
+    with pytest.raises(crm_store.AutomatedReplyOptOut):
+        asyncio.run(whatsapp_send_service.send_template(SLOT, CANDIDATE, "followup", [], sent_by="ai"))
+    provider.send_template.assert_not_called()
