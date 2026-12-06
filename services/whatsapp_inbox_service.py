@@ -126,7 +126,7 @@ async def handle_inbound_message(msg: InboundWaMessage) -> dict:
 
     if msg.message_type == "text":
         capture_automated_reply_opt_out(
-            msg.text or "", user_id, phone_to_synthetic_user_id(phone), channel="whatsapp",
+            msg.text or "", user_id, phone_to_synthetic_user_id(phone), channel="whatsapp", slot=slot,
         )
 
     if not wa_only:

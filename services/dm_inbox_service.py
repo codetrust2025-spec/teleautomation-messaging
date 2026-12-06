@@ -149,7 +149,7 @@ async def _handle_dm_event(
     if direction == "in":
         from services.crm_service import capture_automated_reply_opt_out
 
-        capture_automated_reply_opt_out(text, meta["user_id"], channel="telegram")
+        capture_automated_reply_opt_out(text, meta["user_id"], channel="telegram", slot=slot)
 
     status = "received" if direction == "in" else "sent"
     conv, record, created = append_message(
@@ -536,7 +536,7 @@ async def _sync_conversation_with_client(
             continue
         direction = "out" if bool(getattr(msg, "out", False)) else "in"
         if direction == "in" and getattr(msg, "message", None):
-            capture_automated_reply_opt_out(text, meta["user_id"], channel="telegram")
+            capture_automated_reply_opt_out(text, meta["user_id"], channel="telegram", slot=slot)
         status = "delivered" if direction == "out" else "received"
         _conv, record, created = append_message(
             slot,

@@ -183,6 +183,34 @@ def record_automated_reply_opt_out(*user_ids: int, channel: str) -> None:
             _save(data)
 
 
+def record_automated_reply_opt_in(slot: str, *user_ids: int, channel: str) -> bool:
+    """A candidate who opted out restarts automated messages by sending START.
+
+    The opt-out is removed for every identity of the contact (Telegram id and
+    linked phone) and the re-consent is kept as an audit record."""
+    from core.contact_link_store import get_by_telegram
+    from core.whatsapp_identity import phone_to_synthetic_user_id
+
+    identities = {int(user_id) for user_id in user_ids}
+    for user_id in list(identities):
+        if user_id > 0:
+            link = get_by_telegram(slot, user_id)
+            if link:
+                identities.add(phone_to_synthetic_user_id(link["phone_e164"]))
+    with _lock:
+        data = _load(strict=True)
+        opt_outs = data.get("automated_reply_opt_outs", {})
+        removed = [key for key in map(str, identities) if key in opt_outs]
+        if not removed:
+            return False
+        for key in removed:
+            del opt_outs[key]
+        data.setdefault("automated_reply_opt_ins", {}).update(
+            dict.fromkeys(removed, {"recorded_at": _now_iso(), "channel": channel}))
+        _save(data)
+        return True
+
+
 def automated_reply_opted_out(slot: str, user_id: int) -> bool:
     from core.contact_link_store import get_by_telegram
     from core.whatsapp_identity import phone_to_synthetic_user_id
