@@ -418,7 +418,8 @@ def career_dispatch_records() -> list[dict]:
     data = _load(strict=True)
     withdrawn_ids = data.get("automated_reply_opt_outs", {})
     return [
-        {"id": key, **record, "withdrawn": any(str(uid) in withdrawn_ids for uid in record["contact_ids"])}
+        {"id": key, **record, "withdrawn": bool(record.get("erase_requested_at"))
+         or any(str(uid) in withdrawn_ids for uid in record["contact_ids"])}
         for key, record in data.get("career_consultation_requests", {}).items()
     ]
 
@@ -438,6 +439,24 @@ def update_career_dispatch(lead_id: str, **fields) -> bool:
         record.update(fields)
         _save(data)
         return True
+
+
+def update_career_dispatch_many(updates: dict[str, dict]) -> int:
+    """Apply many dispatcher bookkeeping updates in one write."""
+    if not updates:
+        return 0
+    with _lock:
+        data = _load(strict=True)
+        requests = data.get("career_consultation_requests", {})
+        applied = 0
+        for lead_id, fields in updates.items():
+            record = requests.get(lead_id)
+            if record is not None:
+                record.update(fields)
+                applied += 1
+        if applied:
+            _save(data)
+        return applied
 
 
 def assert_career_delivery_allowed(slot: str, user_id: int, channel: str, *, phone_key: int | None = None) -> None:

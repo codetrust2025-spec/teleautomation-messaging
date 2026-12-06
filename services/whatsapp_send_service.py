@@ -198,6 +198,8 @@ async def send_template(
         return {"ok": False, "error": "WhatsApp BSP not configured"}
 
     assert_automated_reply_allowed(slot, user_id, sent_by)
+    if sent_by == "career_consultation":
+        assert_career_delivery_allowed(slot, user_id, "whatsapp", phone_key=phone_to_synthetic_user_id(phone))
     bsp_name = str(tpl.get("bsp_name") or template_key)
     result = await client.send_template(phone, bsp_name, params)
     if not result.get("ok"):
