@@ -206,6 +206,9 @@ def host(tmp_path: Path):
                 capture_output=True, env={**env, **extra}, timeout=60,
             )
 
+        def environ(self, **extra: str) -> dict:
+            return {**env, **extra}
+
         def calls(self) -> str:
             log = tmp_path / "docker.log"
             return log.read_text(encoding="utf-8") if log.exists() else ""
@@ -649,15 +652,16 @@ class TestTheOneTimeInstaller:
                                   'for last; do :; done; cp "${@: -2:1}" "$last"\n')
         target = host.path / "sbin"
         target.mkdir(exist_ok=True)
-        env = {
-            "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}", "STUB_DIR": str(host.path), "HOME": str(host.path),
-            "TA_INSTALL_SCRIPT": str(target / "teleautomation-deploy"),
-            "TA_INSTALL_WRAPPER": str(target / "teleautomation-compose"),
-            "TA_BACKUP_STATUS": str(host.path / "backup-status.json"),
-            "TA_RELEASE_DIR": str(host.path / "etc"), "TA_COMPOSE_DIR": str(host.path),
-            "TA_ENV_FILE": str(host.path / "prod.env"), "TA_SELF": str(target / "teleautomation-deploy"),
+        # The fixture's environment keeps the log, lock and release record in
+        # tmp_path: without it the installed tool writes to /var/log, which
+        # works only for a root test runner.
+        env = host.environ(
+            PATH=f"{stubs}{os.pathsep}{os.environ['PATH']}",
+            TA_INSTALL_SCRIPT=str(target / "teleautomation-deploy"),
+            TA_INSTALL_WRAPPER=str(target / "teleautomation-compose"),
+            TA_SELF=str(target / "teleautomation-deploy"),
             **extra,
-        }
+        )
         return subprocess.run(["bash", str(INSTALLER)], text=True, capture_output=True, env=env, timeout=60)
 
     def test_it_refuses_to_run_without_root(self, host):
