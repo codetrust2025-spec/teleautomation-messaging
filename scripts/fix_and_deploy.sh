@@ -41,7 +41,13 @@
 # Environment, because this repository holds no environment specifics (see the
 # README: hostnames are supplied per deployment):
 #
-#   KVM1_SSH        required  user@host for the production host
+#   KVM1_SSH        optional  user@host for the production host. Required for
+#                             DEPLOY_VIA=host. Without it a registry release
+#                             reaches the host only through the Operations
+#                             deploy workflow -- gate, backup, rollback checks,
+#                             release, confirm -- and is verified through the
+#                             public site and that workflow's confirm job, so
+#                             no one needs a shell on the host.
 #   KVM1_SSH_KEY    optional  identity file; omit to use your ssh config
 #   PROD_ENV_FILE   optional  host path to the compose env file
 #   COMPOSE_PROJECT optional  compose project name
@@ -97,7 +103,7 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  operations sha   : ${OPERATIONS_SHA:-<the PR head, recorded by ops_pr>}"
   echo "  marketing repo   : $HERE"
   echo "  operations repo  : ${OPS_REPO:-<not found>}"
-  echo "  ssh target       : ${KVM1_SSH:-<unset>}"
+  echo "  ssh target       : ${KVM1_SSH:-<unset: the host is reached only through the deploy workflow>}"
   echo "  compose project  : $COMPOSE_PROJECT"
   echo "  deploy via       : $DEPLOY_VIA"
   echo
@@ -125,7 +131,15 @@ case "$DEPLOY_VIA" in
   *) die "DEPLOY_VIA must be registry or host" ;;
 esac
 
-: "${KVM1_SSH:?set KVM1_SSH to user@host for the production host}"
+# The host build runs on the host, so it needs a shell there. A registry
+# release does not: the deploy workflow holds the only key the host accepts
+# for releases, and the host's own tool backs up, checks rollback readiness,
+# releases and rolls back. Without KVM1_SSH every host step goes through it.
+if [ "$DEPLOY_VIA" = host ]; then
+  : "${KVM1_SSH:?set KVM1_SSH to user@host for the production host (DEPLOY_VIA=host builds there)}"
+fi
+HOST_VIA_WORKFLOW=0
+[ -n "${KVM1_SSH:-}" ] || HOST_VIA_WORKFLOW=1
 [ -n "$OPS_REPO" ] || die "Operations repo not found; check it out beside this one or set OPS_REPO"
 command -v gh >/dev/null || die "gh CLI is required"
 
@@ -157,7 +171,7 @@ mark_done() { echo "$1" >> "$STATE"; }
 
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15)
 [ -n "${KVM1_SSH_KEY:-}" ] && SSH+=(-i "$KVM1_SSH_KEY")
-SSH+=("$KVM1_SSH")
+SSH+=("${KVM1_SSH:-}")
 
 ops_gh() { gh --repo "$(git -C "$OPS_REPO" remote get-url origin | sed 's#.*[:/]\([^/]*/[^/]*\)\.git#\1#')" "$@"; }
 
@@ -396,6 +410,10 @@ run_preflight() {
   git -C "$OPS_REPO" merge-base --is-ancestor "$OPERATIONS_SHA" origin/main 2>/dev/null \
     || die "${OPERATIONS_SHA:0:7} is not on Operations origin/main"
   say "${OPERATIONS_SHA:0:7} is on Operations origin/main"
+  if [ "$HOST_VIA_WORKFLOW" = 1 ]; then
+    say "no KVM1_SSH: the host is reached only through the Operations deploy workflow"
+    return 0
+  fi
   "${SSH[@]}" true || die "cannot reach $KVM1_SSH over SSH"
   say "ssh to $KVM1_SSH ok"
 }
@@ -468,6 +486,12 @@ run_pin_merge() {
 # ── sync ────────────────────────────────────────────────────────────────────
 run_sync() {
   local marketing_sha
+  if [ "$HOST_VIA_WORKFLOW" = 1 ]; then
+    # A registry release runs the image CI built, named by digest in the
+    # host's release file; nothing is built from the host's checkouts.
+    say "registry release by digest: nothing on the host is built from a checkout, so there is nothing to sync"
+    return 0
+  fi
   marketing_sha="$(git -C "$HERE" rev-parse origin/main)"
   "${SSH[@]}" bash -s -- "$OPERATIONS_SHA" "$marketing_sha" <<'REMOTE' || die "sync failed"
 set -euo pipefail
@@ -503,6 +527,11 @@ REMOTE
 # container outside this compose project is not the one a deploy would replace.
 production_matches_target() {
   [ -n "$OPERATIONS_SHA" ] || return 1
+  # Through the workflow the answer is the workflow's: it skips a commit that
+  # is already live, inside the release lock. Asking here as well, without the
+  # binding and container checks only the host can make, could skip a deploy
+  # that is needed.
+  [ "$HOST_VIA_WORKFLOW" = 1 ] && return 1
   "${SSH[@]}" bash -s -- "$OPERATIONS_SHA" "$COMPOSE_PROJECT" "$HEALTH_URL" <<'REMOTE' >/dev/null 2>&1
 set -euo pipefail
 WANT="$1"; PROJECT="$2"; HEALTH="$3"
@@ -535,6 +564,10 @@ REMOTE
 # current release, so releasing onto a stale record turns a failed deploy into
 # an old one. Refuse, and say how to put the record right.
 assert_release_record_is_current() {
+  if [ "$HOST_VIA_WORKFLOW" = 1 ]; then
+    say "the host checks its own release record before releasing, and refuses a stale one"
+    return 0
+  fi
   "${SSH[@]}" "$HOST_DEPLOY_TOOL status" >/dev/null 2>&1 \
     || die "the host's release record does not name what production is serving ('$HOST_DEPLOY_TOOL status' on the host shows both). Record what is serving first -- tag its image $LOCAL_IMAGE:release-<sha> and run '$HOST_DEPLOY_TOOL deploy-local <sha>' -- then re-run"
 }
@@ -613,7 +646,35 @@ run_deploy() {
   release_through_registry
 }
 
+# Through the workflow, verification is what can be seen without a shell on
+# the host: the public /version, /health and page, and the deploy run's
+# confirm job, which asked the host whether its record names what is serving.
+verify_through_workflow() {
+  local base="${PUBLIC_URL%/}" got body code run confirm
+  got="$(curl -fsS -m 15 "$base/version" 2>/dev/null | sed -n 's/.*"sha":"\([0-9a-f]*\)".*/\1/p')"
+  [ "$got" = "$OPERATIONS_SHA" ] || die "the public /version is ${got:-unreachable}, expected $OPERATIONS_SHA"
+  say "/version  ${got:0:7}"
+  body="$(curl -fsS -m 15 "$base/health" 2>/dev/null || true)"
+  grep -q '"status":"ok"' <<<"$body" || die "the public /health is not ok"
+  say "health    ok"
+  code="$(curl -s -o /dev/null -w '%{http_code}' -m 15 "$PUBLIC_URL" || true)"
+  [ "$code" = 200 ] || die "the public site returned ${code:-nothing}"
+  say "public    200"
+  run="$(cat "$DEPLOY_RUN_FILE" 2>/dev/null || true)"
+  [ -n "$run" ] || die "no deploy run is recorded for this release, so the host's release record was never confirmed"
+  confirm="$(ops_gh run view "$run" --json jobs --jq '.jobs[] | select(.name == "confirm") | .conclusion' 2>/dev/null || true)"
+  case "$confirm" in
+    success) say "release record matches (confirm job of run $run)" ;;
+    skipped) say "run $run released nothing: ${OPERATIONS_SHA:0:7} was already live" ;;
+    *) die "the confirm job of deploy run $run did not succeed (${confirm:-not found})" ;;
+  esac
+}
+
 run_verify() {
+  if [ "$HOST_VIA_WORKFLOW" = 1 ]; then
+    verify_through_workflow
+    return 0
+  fi
   "${SSH[@]}" bash -s -- "$OPERATIONS_SHA" "$COMPOSE_PROJECT" "$HEALTH_URL" "$PUBLIC_URL" "$HOST_DEPLOY_TOOL" <<'REMOTE' || die "verification failed"
 set -euo pipefail
 WANT="$1"; PROJECT="$2"; HEALTH="$3"; PUBLIC="$4"; TOOL="$5"

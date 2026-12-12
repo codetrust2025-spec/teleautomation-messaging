@@ -7,6 +7,7 @@
 #   teleautomation-deploy rollback                  restore the previous release
 #   teleautomation-deploy status                    what is recorded and what is serving
 #   teleautomation-deploy init                      record the running container as the release
+#   teleautomation-deploy backup                    run the backup service now and verify its restore test
 #
 # Reached two ways:
 #
@@ -28,6 +29,14 @@
 # exact image, report that commit on /version, be healthy with every other
 # container, keep its loopback port, and serve the public site. Any failure
 # restores the previous release and verifies that instead.
+#
+# Nothing is released without two guarantees, checked here on the host so no
+# caller can skip them: a backup that passed its restore test within
+# BACKUP_MAX_AGE_SECONDS (the pipeline takes one with `backup` just before),
+# and a release record that names what is serving, with that image still on
+# this host, so a failed release has something verified to fall back to.
+# There is no override. `rollback` needs neither: it only puts back code that
+# was live before, and it is what an emergency calls for.
 set -euo pipefail
 umask 077
 
@@ -46,6 +55,12 @@ LOG_FILE="${TA_LOG_FILE:-/var/log/teleautomation-deploy.log}"
 HEALTH_WAIT_SECONDS="${TA_HEALTH_WAIT_SECONDS:-180}"
 POLL_SECONDS="${TA_POLL_SECONDS:-2}"
 SELF="${TA_SELF:-/usr/local/sbin/teleautomation-deploy}"
+# The nightly backup service (deploy/ops in the Operations repository): pg_dump
+# of both databases, both data volumes and the host config, then a full restore
+# test. It records its outcome in BACKUP_STATUS.
+BACKUP_UNIT="${TA_BACKUP_UNIT:-teleautomation-backup.service}"
+BACKUP_STATUS="${TA_BACKUP_STATUS:-/var/lib/teleautomation-monitor/backup-status.json}"
+BACKUP_MAX_AGE_SECONDS="${TA_BACKUP_MAX_AGE_SECONDS:-10800}"
 
 SERVICE=operations-api
 CONTAINER="${PROJECT}-${SERVICE}-1"
@@ -55,7 +70,7 @@ PREVIOUS_FILE="$RELEASE_DIR/operations-release.previous.env"
 say() { printf '  %s\n' "$*"; }
 die() { printf 'FAILED: %s\n' "$*" >&2; exit 1; }
 usage() {
-  sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -87,7 +102,7 @@ case "$VERB" in
     SHA="$2"
     [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || die "sha must be 40 lowercase hex characters"
     ;;
-  rollback|status|init)
+  rollback|status|init|backup)
     [ "$#" -eq 1 ] || usage
     ;;
   *)
@@ -271,6 +286,62 @@ require_initialised() {
   [ -f "$RELEASE_FILE" ] || die "no release is recorded yet; run 'teleautomation-deploy init' as root first"
 }
 
+# ── release guarantees ──────────────────────────────────────────────────────
+# A failed release restores whatever the record names. So before anything
+# restarts, that record must name what is serving, and its image must still be
+# on this host: otherwise "roll back" would put older code live, or nothing.
+require_rollback_ready() {
+  local recorded_sha recorded_image serving
+  recorded_sha="$(release_value "$RELEASE_FILE" OPERATIONS_RELEASE_SHA)"
+  recorded_image="$(release_value "$RELEASE_FILE" OPERATIONS_IMAGE)"
+  serving="$(served_sha)"
+  [ -n "$recorded_sha" ] && [ "$recorded_sha" = "$serving" ] \
+    || die "not rollback-ready: the release record names ${recorded_sha:0:7} but ${serving:-nothing} is serving; refusing to release"
+  [ -n "$recorded_image" ] && [ -n "$(image_id "$recorded_image")" ] \
+    || die "not rollback-ready: the current release image ${recorded_image:-<none>} is not on this host; refusing to release"
+  say "rollback ready: ${recorded_sha:0:7} is recorded, serving, and its image is on this host"
+}
+
+# backup_verdict [since-epoch]: the latest backup run, judged. It must have
+# succeeded, passed its restore test, follow no failed run, and be younger than
+# BACKUP_MAX_AGE_SECONDS -- or, given an epoch, have finished at or after it.
+backup_verdict() {
+  [ -f "$BACKUP_STATUS" ] || { echo "no backup status at $BACKUP_STATUS" >&2; return 1; }
+  python3 - "$BACKUP_STATUS" "$BACKUP_MAX_AGE_SECONDS" "${1:-}" <<'PY'
+import datetime, json, sys
+path, max_age, since = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+def when(value):
+    try:
+        return datetime.datetime.strptime(str(value), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+try:
+    data = json.load(open(path))
+except Exception as exc:
+    sys.exit(f"the backup status is unreadable: {exc}")
+now = datetime.datetime.now(datetime.timezone.utc)
+done, tested = when(data.get("last_success_at")), when(data.get("last_restore_test_at"))
+if data.get("last_result") != "ok":
+    sys.exit(f"the last backup run failed: {data.get('last_error') or data.get('last_result') or 'no result'}")
+if int(data.get("consecutive_failures") or 0) != 0:
+    sys.exit(f"{data.get('consecutive_failures')} backup runs have failed in a row")
+if done is None or tested is None or tested < done:
+    sys.exit("the last backup has no passed restore test recorded")
+age = int((now - done).total_seconds())
+if since:
+    if done.timestamp() < int(since):
+        sys.exit(f"no backup finished since this request (the last finished {age // 60} min ago)")
+elif age > max_age:
+    sys.exit(f"the last verified backup finished {age // 60} min ago, older than the {max_age // 60} min allowed")
+print(f"  backup verified: snapshot {data.get('last_snapshot') or '?'}, finished {data['last_success_at']} "
+      f"({age // 60} min ago), restore test passed")
+PY
+}
+
+require_verified_backup() {
+  backup_verdict || die "no verified backup; refusing to release (the pipeline's backup step takes one: 'teleautomation-deploy backup')"
+}
+
 # ── verbs ───────────────────────────────────────────────────────────────────
 case "$VERB" in
   status)
@@ -284,6 +355,8 @@ case "$VERB" in
     serving="$(served_sha)"
     say "serving: ${serving:-unreachable}"
     recorded="$(release_value "$RELEASE_FILE" OPERATIONS_RELEASE_SHA)"
+    # Reported, not required: status answers "what would a release face?".
+    backup_verdict 2>&1 | sed 's/^ *//; s/^/  backup: /' || true
     if [ -n "$recorded" ] && [ "$recorded" != "$serving" ]; then
       say "WARNING: the recorded release is not what is serving"
       exit 1
@@ -334,6 +407,8 @@ case "$VERB" in
     take_lock
     require_initialised
     pull_and_inspect
+    require_rollback_ready
+    require_verified_backup
     release_image "$REF" "$SHA" "$DIGEST"
     ;;
 
@@ -348,7 +423,28 @@ case "$VERB" in
     [ -n "$(image_id "$LOCAL_REF")" ] || die "there is no host-built image $LOCAL_REF"
     inspect_image "$LOCAL_REF" "$SHA"
     say "$LOCAL_REF was built from ${SHA:0:7}"
+    require_rollback_ready
+    require_verified_backup
     release_image "$LOCAL_REF" "$SHA" ""
+    ;;
+
+  backup)
+    # Holds the deploy lock throughout, so nothing is released mid-backup.
+    # `systemctl start` on the oneshot unit returns when the run, its restore
+    # test included, has finished; if the nightly run is already going, it
+    # waits for that one, which then finishes after this request and counts.
+    take_lock
+    systemctl cat "$BACKUP_UNIT" >/dev/null 2>&1 \
+      || die "the backup service $BACKUP_UNIT is not installed on this host (deploy/ops/install.sh in the Operations repository installs it)"
+    since="$(date -u +%s)"
+    say "running $BACKUP_UNIT (dump, copy, restore test)"
+    if ! systemctl start "$BACKUP_UNIT"; then
+      log_result backup-failed
+      backup_verdict "$since" >&2 || true
+      die "the backup service failed; nothing may be released until a backup verifies"
+    fi
+    backup_verdict "$since" || { log_result backup-unverified; die "the backup ran but did not verify"; }
+    log_result backup-verified
     ;;
 
   rollback)
