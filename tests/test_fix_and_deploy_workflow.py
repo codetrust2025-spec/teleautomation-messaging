@@ -221,12 +221,36 @@ def test_it_rejects_a_short_sha():
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash unavailable")
-def test_a_branch_alone_is_a_valid_target():
+def test_a_branch_alone_is_a_valid_target(tmp_path):
     """The whole point of the extension: hand it a branch and it opens the
-    Operations PR itself. It must get past argument validation without a sha."""
-    result = _run(OPERATIONS_BRANCH="fix/anything")
+    Operations PR itself. It must get past argument validation without a sha.
+
+    Hermetic: no `gh` on PATH and a throwaway Operations path, so the run stops
+    at the gh check, before any stage could touch a real repository.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("dirname",):
+        (bin_dir / tool).symlink_to(shutil.which(tool))
+    result = subprocess.run(
+        [shutil.which("bash"), str(SCRIPT)], capture_output=True, text=True, check=False, cwd=str(ROOT),
+        env={"PATH": str(bin_dir), "HOME": str(tmp_path), "OPERATIONS_BRANCH": "fix/anything",
+             "OPS_REPO": str(tmp_path)},
+    )
+    assert result.returncode != 0
     assert "OPERATIONS_BRANCH" not in result.stderr, result.stderr
-    assert "KVM1_SSH" in result.stderr, "should now be asking for the next missing thing"
+    # A registry release needs no shell on the host, so the next thing asked
+    # for is the gh CLI, not an SSH target.
+    assert "KVM1_SSH" not in result.stderr, result.stderr
+    assert "gh CLI is required" in result.stderr, "should now be asking for the next missing thing"
+    assert not (ROOT / ".deploy-state" / "fix-anything.stages").exists()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash unavailable")
+def test_the_host_build_still_needs_a_shell_on_the_host():
+    result = _run(OPERATIONS_BRANCH="fix/anything", DEPLOY_VIA="host")
+    assert result.returncode != 0
+    assert "KVM1_SSH" in result.stderr
 
 
 def test_it_opens_the_operations_pr_from_the_branch_commits():
@@ -387,3 +411,28 @@ def test_a_resumed_run_follows_the_release_it_started():
 def test_verify_requires_the_record_to_name_what_is_serving():
     block = script().split("run_verify() {", 1)[1].split("\nREMOTE\n", 1)[0]
     assert '"$TOOL" status' in block
+
+
+
+class TestARegistryReleaseNeedsNoShellOnTheHost:
+    """Without KVM1_SSH, every host step goes through the Operations deploy
+    workflow, which backs up, checks rollback readiness, releases, rolls back
+    and confirms. Nothing is skipped: each guard has a workflow-side owner."""
+
+    def test_every_ssh_stage_has_a_workflow_branch(self):
+        for name in ("run_preflight", "run_sync", "production_matches_target",
+                     "assert_release_record_is_current", "run_verify"):
+            assert 'HOST_VIA_WORKFLOW" = 1' in _block(name), name
+
+    def test_it_never_skips_a_deploy_on_a_check_it_cannot_complete(self):
+        block = _block("production_matches_target")
+        assert '[ "$HOST_VIA_WORKFLOW" = 1 ] && return 1' in block
+
+    def test_verification_reads_the_public_site_and_the_confirm_job(self):
+        block = _block("verify_through_workflow")
+        assert '"$base/version"' in block and '"$base/health"' in block
+        assert 'select(.name == "confirm")' in block
+        assert "die" in block.split("*)", 1)[1], "an unconfirmed release must fail verify"
+
+    def test_the_host_build_path_is_unchanged(self):
+        assert '"${SSH[@]}" "$HOST_DEPLOY_TOOL deploy-local' in _block("run_deploy")

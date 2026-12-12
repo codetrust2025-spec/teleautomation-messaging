@@ -13,6 +13,8 @@ import os
 import re
 import shutil
 import stat
+import datetime
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -121,6 +123,37 @@ printf '%s' "${STUB_PUBLIC_CODE:-200}"
 """
 
 
+# Fake systemctl for the backup service. `start` plays one backup run:
+# STUB_BACKUP_RUN=ok writes a passed run finishing now, fail a failed run (and
+# exits non-zero, as systemd does for a failed oneshot), stale leaves the status
+# file as it was. STUB_NO_BACKUP_UNIT=1 makes the unit unknown.
+SYSTEMCTL_STUB = r"""#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >> "$STUB_DIR/docker.log"
+case "$1" in
+  cat) [ "${STUB_NO_BACKUP_UNIT:-0}" = 1 ] && exit 1; exit 0 ;;
+  start)
+    run="${STUB_BACKUP_RUN:-ok}"
+    [ "$run" = stale ] && exit 0
+    python3 - "$TA_BACKUP_STATUS" "$run" <<'PY'
+import datetime, json, sys
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+data = {"last_result": sys.argv[2], "last_attempt_at": now}
+if sys.argv[2] == "ok":
+    data.update(last_success_at=now, last_restore_test_at=now, last_snapshot="snap-new", consecutive_failures=0)
+else:
+    data.update(last_error="failed at step: restore test", consecutive_failures=1)
+json.dump(data, open(sys.argv[1], "w"))
+PY
+    [ "$run" = ok ] ;;
+esac
+"""
+
+
+def _stamp(minutes_ago: int) -> str:
+    moment = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=minutes_ago)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _write(path: Path, body: str) -> None:
     path.write_text(body, encoding="utf-8", newline="\n")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -137,6 +170,7 @@ def host(tmp_path: Path):
     _write(stubs / "flock", "#!/usr/bin/env bash\nexit 0\n")
     _write(stubs / "ps", '#!/usr/bin/env bash\nprintf "%s" "${STUB_PS:-}"\n')
     _write(stubs / "sleep", "#!/usr/bin/env bash\nexit 0\n")
+    _write(stubs / "systemctl", SYSTEMCTL_STUB)
 
     etc = tmp_path / "etc"
     etc.mkdir()
@@ -158,6 +192,7 @@ def host(tmp_path: Path):
         "TA_HEALTH_WAIT_SECONDS": "4",
         "TA_POLL_SECONDS": "1",
         "TA_SELF": str(SCRIPT),
+        "TA_BACKUP_STATUS": str(tmp_path / "backup-status.json"),
     }
 
     class Host:
@@ -181,6 +216,12 @@ def host(tmp_path: Path):
                 encoding="utf-8",
             )
 
+        def backup(self, **fields) -> None:
+            """The backup service's status file; by default a run that passed 10 minutes ago."""
+            data = {"last_result": "ok", "last_success_at": _stamp(10), "last_restore_test_at": _stamp(10),
+                    "last_snapshot": "snap-1", "consecutive_failures": 0, **fields}
+            (tmp_path / "backup-status.json").write_text(json.dumps(data), encoding="utf-8")
+
         def serving(self, sha: str, image: str) -> None:
             state = tmp_path / "state"
             state.mkdir(exist_ok=True)
@@ -188,7 +229,9 @@ def host(tmp_path: Path):
             safe = "".join(c if c.isalnum() else "_" for c in image)
             (state / "running_image").write_text(f"sha256:id-{safe}\n", encoding="utf-8")
 
-    return Host()
+    h = Host()
+    h.backup()
+    return h
 
 
 CREDENTIALS = f"octocat\n{TOKEN}\n"
@@ -315,12 +358,17 @@ class TestDeploy:
         assert len([line for line in host.calls().splitlines() if " up " in line]) == 2
         assert "failed-rolled-back" in (host.path / "deploy.log").read_text()
 
-    def test_without_a_usable_previous_image_it_says_production_needs_attention(self, host):
+    def test_without_a_usable_previous_image_nothing_is_restarted(self, host):
+        # This used to restart, fail, find nothing to restore and report that
+        # production needed attention. The rollback-readiness check now refuses
+        # before the restart, so production stays on the release it had.
         host.record(host.release, OLD_IMAGE, OTHER_SHA)
         host.serving(OTHER_SHA, OLD_IMAGE)
         result = host.run("deploy", SHA, DIGEST, stdin=CREDENTIALS, STUB_BROKEN_SHA=SHA, STUB_MISSING_IMAGES=OLD_IMAGE)
         assert result.returncode != 0
-        assert "needs attention" in result.stderr
+        assert "not rollback-ready" in result.stderr
+        assert " up " not in host.calls()
+        assert f"OPERATIONS_IMAGE={OLD_IMAGE}" in host.release.read_text()
 
     def test_redeploying_the_live_image_keeps_the_real_previous_release(self, host):
         host.record(host.release, REF, SHA, DIGEST)
@@ -462,3 +510,183 @@ class TestTheWrapperAndProvisioning:
         assert "command=\"%s\",restrict %s" in text
         assert "NOPASSWD: %s" in text and 'SCRIPT=/usr/local/sbin/teleautomation-deploy' in text
         assert "visudo -cf" in text
+
+
+def ups(host) -> int:
+    return len([line for line in host.calls().splitlines() if " up " in line])
+
+
+class TestNothingIsReleasedWithoutAVerifiedBackup:
+    """deploy and deploy-local check the backup on the host itself, so no caller
+    can release past a missing, failed, stale or untested backup."""
+
+    def _ready(self, host):
+        host.record(host.release, OLD_IMAGE, OTHER_SHA)
+        host.serving(OTHER_SHA, OLD_IMAGE)
+
+    @pytest.mark.parametrize("fields, said", [
+        ({"last_result": "failed", "last_error": "failed at step: pg_dump"}, "last backup run failed: failed at step: pg_dump"),
+        ({"last_success_at": _stamp(4 * 60), "last_restore_test_at": _stamp(4 * 60)}, "older than the 180 min allowed"),
+        ({"consecutive_failures": 2}, "2 backup runs have failed in a row"),
+        ({"last_restore_test_at": _stamp(60 * 24)}, "no passed restore test"),
+        ({"last_restore_test_at": None}, "no passed restore test"),
+    ])
+    def test_a_backup_that_does_not_verify_stops_the_deploy_before_anything_restarts(self, host, fields, said):
+        self._ready(host)
+        host.backup(**fields)
+        result = host.run("deploy", SHA, DIGEST, stdin=CREDENTIALS)
+        assert result.returncode != 0
+        assert said in result.stderr
+        assert "refusing to release" in result.stderr
+        assert ups(host) == 0
+        assert f"OPERATIONS_IMAGE={OLD_IMAGE}" in host.release.read_text()
+
+    def test_no_backup_status_at_all_stops_the_deploy(self, host):
+        self._ready(host)
+        (host.path / "backup-status.json").unlink()
+        result = host.run("deploy", SHA, DIGEST, stdin=CREDENTIALS)
+        assert result.returncode != 0
+        assert "no verified backup" in result.stderr
+        assert ups(host) == 0
+
+    def test_the_break_glass_host_build_needs_the_backup_too(self, host):
+        self._ready(host)
+        host.backup(last_result="failed")
+        result = host.run("deploy-local", SHA)
+        assert result.returncode != 0
+        assert "refusing to release" in result.stderr
+        assert ups(host) == 0
+
+    def test_a_fresh_verified_backup_lets_the_release_through_and_says_so(self, host):
+        self._ready(host)
+        result = host.run("deploy", SHA, DIGEST, stdin=CREDENTIALS)
+        assert result.returncode == 0, result.stderr
+        assert "backup verified: snapshot snap-1" in result.stdout
+        assert "rollback ready: bbbbbbb" in result.stdout
+        assert "is live" in result.stdout
+
+    def test_rollback_needs_no_backup(self, host):
+        host.record(host.release, REF, SHA, DIGEST)
+        host.record(host.previous, OLD_IMAGE, OTHER_SHA)
+        host.serving(SHA, REF)
+        host.backup(last_result="failed")
+        assert host.run("rollback").returncode == 0
+
+
+class TestNothingIsReleasedUnlessItCanBeRolledBack:
+    def test_a_record_that_does_not_name_what_serves_stops_the_deploy(self, host):
+        host.record(host.release, OLD_IMAGE, OTHER_SHA)
+        host.serving(SHA, REF)
+        result = host.run("deploy", SHA, DIGEST, stdin=CREDENTIALS)
+        assert result.returncode != 0
+        assert "not rollback-ready" in result.stderr
+        assert ups(host) == 0
+
+    def test_a_current_image_missing_from_the_host_stops_the_deploy(self, host):
+        host.record(host.release, OLD_IMAGE, OTHER_SHA)
+        host.serving(OTHER_SHA, OLD_IMAGE)
+        result = host.run("deploy", SHA, DIGEST, stdin=CREDENTIALS, STUB_MISSING_IMAGES=OLD_IMAGE)
+        assert result.returncode != 0
+        assert "is not on this host" in result.stderr
+        assert ups(host) == 0
+
+
+class TestTheBackupVerb:
+    def test_it_runs_the_backup_service_and_accepts_only_a_run_that_finished_now(self, host):
+        host.backup(last_snapshot="snap-old")
+        result = host.run("backup")
+        assert result.returncode == 0, result.stderr
+        assert "systemctl start teleautomation-backup.service" in host.calls()
+        assert "backup verified: snapshot snap-new" in result.stdout
+        assert "backup-verified" in (host.path / "deploy.log").read_text()
+
+    def test_a_failed_backup_run_fails_and_says_why(self, host):
+        result = host.run("backup", STUB_BACKUP_RUN="fail")
+        assert result.returncode != 0
+        assert "failed at step: restore test" in result.stderr
+        assert "backup-failed" in (host.path / "deploy.log").read_text()
+
+    def test_an_older_success_does_not_count_for_this_request(self, host):
+        host.backup()  # passed 10 minutes ago: fine for a deploy, not for "back up now"
+        result = host.run("backup", STUB_BACKUP_RUN="stale")
+        assert result.returncode != 0
+        assert "no backup finished since this request" in result.stderr
+
+    def test_a_host_without_the_backup_service_says_what_installs_it(self, host):
+        result = host.run("backup", STUB_NO_BACKUP_UNIT="1")
+        assert result.returncode != 0
+        assert "deploy/ops/install.sh" in result.stderr
+        assert "systemctl start" not in host.calls()
+
+    def test_it_holds_the_deploy_lock(self, host):
+        result = host.run("backup", STUB_PS="docker compose -p x build operations-api\n")
+        assert result.returncode != 0
+        assert "systemctl start" not in host.calls()
+
+    def test_the_deploy_key_can_ask_for_it_and_nothing_more(self, host):
+        result = host.run(STUB_UID="1000", SSH_ORIGINAL_COMMAND="backup")
+        assert f"sudo -n {SCRIPT} backup" in host.calls()
+        assert host.run("backup", "now").returncode != 0
+
+    def test_status_reports_the_backup(self, host):
+        host.record(host.release, REF, SHA, DIGEST)
+        host.serving(SHA, REF)
+        result = host.run("status")
+        assert result.returncode == 0, result.stderr
+        assert "backup: backup verified: snapshot snap-1" in result.stdout
+
+
+INSTALLER = ROOT / "deploy" / "production" / "install_release_tools.sh"
+
+
+class TestTheOneTimeInstaller:
+    """install_release_tools.sh puts this checkout's tools on the host and says
+    whether an unattended release is possible yet."""
+
+    def _run(self, host, **extra):
+        stubs = host.path / "bin"
+        _write(stubs / "install", '#!/usr/bin/env bash\nprintf "install %s\\n" "$*" >> "$STUB_DIR/docker.log"\n'
+                                  'for last; do :; done; cp "${@: -2:1}" "$last"\n')
+        target = host.path / "sbin"
+        target.mkdir(exist_ok=True)
+        env = {
+            "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}", "STUB_DIR": str(host.path), "HOME": str(host.path),
+            "TA_INSTALL_SCRIPT": str(target / "teleautomation-deploy"),
+            "TA_INSTALL_WRAPPER": str(target / "teleautomation-compose"),
+            "TA_BACKUP_STATUS": str(host.path / "backup-status.json"),
+            "TA_RELEASE_DIR": str(host.path / "etc"), "TA_COMPOSE_DIR": str(host.path),
+            "TA_ENV_FILE": str(host.path / "prod.env"), "TA_SELF": str(target / "teleautomation-deploy"),
+            **extra,
+        }
+        return subprocess.run(["bash", str(INSTALLER)], text=True, capture_output=True, env=env, timeout=60)
+
+    def test_it_refuses_to_run_without_root(self, host):
+        result = self._run(host, STUB_UID="1000")
+        assert result.returncode != 0 and "run as root" in result.stderr
+        assert "install " not in host.calls()
+
+    def test_it_installs_both_tools_and_reports_ready(self, host):
+        host.record(host.release, REF, SHA, DIGEST)
+        host.serving(SHA, REF)
+        result = self._run(host)
+        assert result.returncode == 0, result.stderr
+        assert (host.path / "sbin" / "teleautomation-deploy").read_text() == SCRIPT.read_text()
+        assert "install -o root -g root -m 0755" in host.calls()
+        assert "systemctl start teleautomation-backup.service" in host.calls()
+        assert "backup verified: snapshot snap-new" in result.stdout and "Ready:" in result.stdout
+
+    def test_a_backup_that_fails_is_not_called_ready(self, host):
+        host.record(host.release, REF, SHA, DIGEST)
+        host.serving(SHA, REF)
+        result = self._run(host, STUB_BACKUP_RUN="fail")
+        assert result.returncode != 0
+        assert "every release is refused" in result.stderr
+        assert "Ready:" not in result.stdout
+
+    def test_a_host_without_the_backup_service_is_not_called_ready(self, host):
+        host.record(host.release, REF, SHA, DIGEST)
+        host.serving(SHA, REF)
+        result = self._run(host, STUB_NO_BACKUP_UNIT="1")
+        assert result.returncode != 0
+        assert "deploy/ops/install.sh" in result.stderr
+        assert "Ready:" not in result.stdout

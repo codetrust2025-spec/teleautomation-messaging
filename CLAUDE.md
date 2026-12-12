@@ -44,10 +44,10 @@ Being unsure whether a change is worth deploying is not one of these. Ship it.
 
 ```bash
 # from a branch: opens the Operations PR, merges it, then ships it
-OPERATIONS_BRANCH=fix/thing KVM1_SSH=user@host bash scripts/fix_and_deploy.sh
+OPERATIONS_BRANCH=fix/thing bash scripts/fix_and_deploy.sh
 
 # or from a commit already on Operations main
-OPERATIONS_SHA=<40-hex> KVM1_SSH=user@host bash scripts/fix_and_deploy.sh
+OPERATIONS_SHA=<40-hex> bash scripts/fix_and_deploy.sh
 ```
 
 Stages, each idempotent and recorded so an interrupted run resumes rather than
@@ -100,6 +100,19 @@ builds on the host and tags the image `release-<sha>`, and `deploy` hands it to
 verifies it, and restores the previous release if it does not verify; `verify`
 then also requires `teleautomation-deploy status` to show the record naming
 what is serving.
+
+Every registry release runs, unattended and in order: green CI on the exact
+commit (the deploy workflow's `gate`), a fresh backup with its restore test
+(`backup`: the host's own backup service), the release (`deploy`: the host
+refuses unless that backup verified within 3 hours and its release record names
+what is serving with the image still present, then verifies and rolls back on
+failure), and an outside check (`confirm`: public `/version`, `/health`, and the
+host's `status`). Those guards live on the host, so nothing can release past
+them. Without `KVM1_SSH`, a registry release needs no shell on the host: every
+host step goes through that workflow. `KVM1_SSH` is needed only for
+`DEPLOY_VIA=host`. A change to `teleautomation-deploy` reaches the host only
+when root runs `deploy/production/install_release_tools.sh` from the Marketing
+checkout, once per change.
 
 This repository holds no environment specifics — hostnames and paths come from
 the environment (`KVM1_SSH`, `KVM1_SSH_KEY`, `PROD_ENV_FILE`), never from
