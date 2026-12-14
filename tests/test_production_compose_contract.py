@@ -10,7 +10,7 @@ COMPOSE = (ROOT / "docker-compose.production.yml").read_text(encoding="utf-8")
 # release, and a test that tracked the file automatically would guard
 # nothing. f952a08 adds the Gmail Pub/Sub push exemption
 # (teleautomation-business#25).
-OPERATIONS_RELEASE = "e3e5d24bfc3f96065073e2c714da1b10528cab29"
+OPERATIONS_RELEASE = "a898a644004002dc9696e4942a097aa500fefbe5"
 
 
 def test_production_compose_is_the_unified_stack() -> None:
