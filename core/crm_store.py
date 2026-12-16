@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 from datetime import datetime, timezone
-from threading import Lock
+from threading import RLock
 
 from core.config import DATA_DIR
 
@@ -22,7 +22,7 @@ CRM_STATUSES = frozenset({
 CRM_INACTIVE_STATUSES = frozenset({"converted", "not_interested", "spam"})
 
 _CRM_FILE = os.path.join(DATA_DIR, "crm", "leads.json")
-_lock = Lock()
+_lock = RLock()
 _UNSET = object()
 
 
@@ -38,7 +38,7 @@ def _empty() -> dict:
     return {"leads": {}, "updated_at": _now_iso()}
 
 
-def _load() -> dict:
+def _load(*, strict: bool = False) -> dict:
     with _lock:
         if not os.path.exists(_CRM_FILE):
             return _empty()
@@ -46,10 +46,12 @@ def _load() -> dict:
             with open(_CRM_FILE, encoding="utf-8") as f:
                 data = json.load(f)
             if not isinstance(data, dict):
-                return _empty()
+                raise ValueError("Invalid CRM store")
             data.setdefault("leads", {})
             return data
-        except (json.JSONDecodeError, OSError):
+        except (ValueError, OSError):
+            if strict:
+                raise
             return _empty()
 
 
@@ -91,77 +93,141 @@ def upsert_lead(
     username: str | None = None,
 ) -> dict:
     """Create or update a lead. reminder_timestamp=__unset__ means do not change."""
-    data = _load()
-    key = _lead_key(slot, user_id)
-    now = _now_iso()
-    lead = dict(data["leads"].get(key) or {})
-    if not lead:
-        lead = {
-            "user_id": int(user_id),
-            "account_id": slot,
-            "status": "new",
-            "notes": "",
-            "reminder_timestamp": None,
-            "created_at": now,
-            "last_contact_time": now,
-            "first_message_at": None,
-            "last_user_message_at": None,
-            "last_reply_at": None,
-            "reply_handled_at": None,
-            "name": "",
-            "username": "",
-        }
-    if name is not None:
-        lead["name"] = str(name).strip()
-    if username is not None:
-        lead["username"] = str(username).strip().lstrip("@")
-    if status is not None:
-        st = str(status).strip().lower().replace(" ", "_").replace("/", "_")
-        if st in ("spam_timepass", "timepass"):
-            st = "spam"
-        if st in CRM_STATUSES:
-            lead["status"] = st
-            if st == "spam":
+    with _lock:
+        data = _load(strict=True)
+        key = _lead_key(slot, user_id)
+        now = _now_iso()
+        lead = dict(data["leads"].get(key) or {})
+        if not lead:
+            lead = {
+                "user_id": int(user_id),
+                "account_id": slot,
+                "status": "new",
+                "notes": "",
+                "reminder_timestamp": None,
+                "created_at": now,
+                "last_contact_time": now,
+                "first_message_at": None,
+                "last_user_message_at": None,
+                "last_reply_at": None,
+                "reply_handled_at": None,
+                "name": "",
+                "username": "",
+            }
+        if name is not None:
+            lead["name"] = str(name).strip()
+        if username is not None:
+            lead["username"] = str(username).strip().lstrip("@")
+        if status is not None:
+            st = str(status).strip().lower().replace(" ", "_").replace("/", "_")
+            if st in ("spam_timepass", "timepass"):
+                st = "spam"
+            if st in CRM_STATUSES:
+                lead["status"] = st
+                if st == "spam":
+                    lead["reminder_timestamp"] = None
+        if notes is not None:
+            lead["notes"] = str(notes)
+        if reminder_timestamp is not _UNSET:
+            if reminder_timestamp is None:
                 lead["reminder_timestamp"] = None
-    if notes is not None:
-        lead["notes"] = str(notes)
-    if reminder_timestamp is not _UNSET:
-        if reminder_timestamp is None:
-            lead["reminder_timestamp"] = None
-        elif isinstance(reminder_timestamp, (int, float)):
-            lead["reminder_timestamp"] = datetime.fromtimestamp(
-                float(reminder_timestamp), tz=timezone.utc
-            ).isoformat()
-        else:
-            lead["reminder_timestamp"] = str(reminder_timestamp)
-    if last_user_message_at is not _UNSET:
-        lead["last_user_message_at"] = last_user_message_at
-    if last_reply_at is not _UNSET:
-        lead["last_reply_at"] = last_reply_at
-    if reply_handled_at is not _UNSET:
-        lead["reply_handled_at"] = reply_handled_at
-    if touch_contact:
-        lead["last_contact_time"] = now
-    if incoming and not lead.get("first_message_at"):
-        lead["first_message_at"] = now
-    if incoming:
-        lead["last_user_message_at"] = now
-        lead["last_contact_time"] = now
-    if outgoing:
-        lead["last_reply_at"] = now
-        lead["last_contact_time"] = now
-    if mark_handled:
-        lead["reply_handled_at"] = now
-    data["leads"][key] = lead
-    _save(data)
-    return dict(lead)
+            elif isinstance(reminder_timestamp, (int, float)):
+                lead["reminder_timestamp"] = datetime.fromtimestamp(
+                    float(reminder_timestamp), tz=timezone.utc
+                ).isoformat()
+            else:
+                lead["reminder_timestamp"] = str(reminder_timestamp)
+        if last_user_message_at is not _UNSET:
+            lead["last_user_message_at"] = last_user_message_at
+        if last_reply_at is not _UNSET:
+            lead["last_reply_at"] = last_reply_at
+        if reply_handled_at is not _UNSET:
+            lead["reply_handled_at"] = reply_handled_at
+        if touch_contact:
+            lead["last_contact_time"] = now
+        if incoming and not lead.get("first_message_at"):
+            lead["first_message_at"] = now
+        if incoming:
+            lead["last_user_message_at"] = now
+            lead["last_contact_time"] = now
+        if outgoing:
+            lead["last_reply_at"] = now
+            lead["last_contact_time"] = now
+        if mark_handled:
+            lead["reply_handled_at"] = now
+        data["leads"][key] = lead
+        _save(data)
+        return dict(lead)
 
 
 def delete_lead(slot: str, user_id: int) -> bool:
-    data = _load()
-    key = _lead_key(slot, user_id)
-    if key not in data.get("leads", {}):
+    with _lock:
+        data = _load(strict=True)
+        key = _lead_key(slot, user_id)
+        if key not in data.get("leads", {}):
+            return False
+        del data["leads"][key]
+        _save(data)
+        return True
+
+
+def record_automated_reply_opt_out(*user_ids: int, channel: str) -> None:
+    """Keep suppression separate from mutable CRM lead status and inbox deletion."""
+    with _lock:
+        data = _load(strict=True)
+        opt_outs = data.setdefault("automated_reply_opt_outs", {})
+        new_keys = {str(int(user_id)) for user_id in user_ids} - opt_outs.keys()
+        if new_keys:
+            record = {"recorded_at": _now_iso(), "channel": channel}
+            opt_outs.update(dict.fromkeys(new_keys, record))
+            _save(data)
+
+
+def record_automated_reply_opt_in(slot: str, *user_ids: int, channel: str) -> bool:
+    """A candidate who opted out restarts automated messages by sending START.
+
+    The opt-out is removed for every identity of the contact (Telegram id and
+    linked phone) and the re-consent is kept as an audit record."""
+    from core.contact_link_store import get_by_telegram
+    from core.whatsapp_identity import phone_to_synthetic_user_id
+
+    identities = {int(user_id) for user_id in user_ids}
+    for user_id in list(identities):
+        if user_id > 0:
+            link = get_by_telegram(slot, user_id)
+            if link:
+                identities.add(phone_to_synthetic_user_id(link["phone_e164"]))
+    with _lock:
+        data = _load(strict=True)
+        opt_outs = data.get("automated_reply_opt_outs", {})
+        removed = [key for key in map(str, identities) if key in opt_outs]
+        if not removed:
+            return False
+        for key in removed:
+            del opt_outs[key]
+        data.setdefault("automated_reply_opt_ins", {}).update(
+            dict.fromkeys(removed, {"recorded_at": _now_iso(), "channel": channel}))
+        _save(data)
+        return True
+
+
+def automated_reply_opted_out(slot: str, user_id: int) -> bool:
+    from core.contact_link_store import get_by_telegram
+    from core.whatsapp_identity import phone_to_synthetic_user_id
+
+    opt_outs = _load(strict=True).get("automated_reply_opt_outs", {})
+    if str(int(user_id)) in opt_outs:
+        return True
+    if not opt_outs or int(user_id) < 0:
         return False
-    del data["leads"][key]
-    _save(data)
-    return True
+    link = get_by_telegram(slot, user_id)
+    return bool(link and str(phone_to_synthetic_user_id(link["phone_e164"])) in opt_outs)
+
+
+class AutomatedReplyOptOut(RuntimeError):
+    """The candidate has withdrawn permission for automated replies."""
+
+
+def assert_automated_reply_allowed(slot: str, user_id: int, sent_by: str) -> None:
+    if sent_by == "ai" and automated_reply_opted_out(slot, user_id):
+        raise AutomatedReplyOptOut("Candidate opted out of automated replies")
