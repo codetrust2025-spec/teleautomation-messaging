@@ -24,7 +24,7 @@ name: teleautomation-production
 # approved production release. The source checkout must still be verified at
 # this exact commit before any build.
 x-release-shas:
-  operations: &operations-release 6c6bbc4cc22d028a444cf9f492779d7b9826cfb6
+  operations: &operations-release 49540910b24fcbd04c2dae7a6c66bc5c7cd537f0
 
 x-capped-logs: &capped
   driver: json-file
