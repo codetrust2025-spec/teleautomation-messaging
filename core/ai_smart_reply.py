@@ -2005,11 +2005,6 @@ def _tech_needle_in_blob(needle: str, blob: str) -> bool:
     return n in b
 
 
-def _user_requests_ai_off(user_text: str) -> bool:
-    t = (user_text or "").lower()
-    return any(m in t for m in _USER_AI_OPT_OUT_MARKERS)
-
-
 def _user_reports_service_failure(user_text: str) -> bool:
     t = (user_text or "").lower()
     return any(m in t for m in _SERVICE_COMPLAINT_MARKERS)
@@ -2066,8 +2061,6 @@ def _karthik_resume_waiting_client(slot: str, user_id: int, state: dict) -> dict
 
 
 def _human_only_lock_reason(slot: str, user_id: int, user_text: str) -> str | None:
-    if _user_requests_ai_off(user_text):
-        return "user_opt_out"
     if _lead_has_human_owned_thread(slot, user_id):
         if _client_turn_waiting(slot, user_id):
             return None
@@ -2945,27 +2938,11 @@ _OPERATOR_DEFER_MARKERS = (
     "just wait", "team will respond", "team will repond", "informed my team",
 )
 _AI_DISABLE_STICKY_REASONS = frozenset({
-    "user_opt_out",
+    "user_opt_out",  # Keep previously disabled contacts locked.
     "human_owned",
     "manual",
     "service_complaint",
 })
-_USER_AI_OPT_OUT_MARKERS = (
-    "turn off this bot",
-    "turn off bot",
-    "turn off the bot",
-    "stop bot",
-    "stop this bot",
-    "stop the bot",
-    "bot reply",
-    "stop auto reply",
-    "stop automated",
-    "disable bot",
-    "no bot",
-    "shut off bot",
-    "kill the bot",
-    "please turn off",
-)
 _PAYMENT_THREAD_MARKERS = (
     "received 3k",
     "received 5k",
