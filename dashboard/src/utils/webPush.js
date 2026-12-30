@@ -93,6 +93,23 @@ async function postSubscription(subscription, method = 'POST') {
   return data
 }
 
+function sameKey(subscription, key) {
+  const used = subscription.options?.applicationServerKey
+  if (!used) return true // the browser does not say which key it used
+  const bytes = new Uint8Array(used)
+  return bytes.length === key.length && bytes.every((b, i) => b === key[i])
+}
+
+/** This browser's subscription for the server's current key: the existing one, or a new one when it is missing or was
+ * made with an earlier key (the push service refuses those). Needs notification permission. */
+async function currentSubscription(reg) {
+  const key = urlBase64ToUint8Array(await fetchVapidPublicKey())
+  const existing = await getExistingSubscription(reg)
+  if (existing && sameKey(existing, key)) return existing
+  if (existing) await existing.unsubscribe()
+  return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key })
+}
+
 export async function enableWebPush() {
   if (!isWebPushSupported()) {
     throw new Error('Push notifications are not supported in this browser')
@@ -102,14 +119,7 @@ export async function enableWebPush() {
   }
   const reg = await registerServiceWorker()
   if (!reg) throw new Error('Could not register service worker')
-  const publicKey = await fetchVapidPublicKey()
-  let sub = await getExistingSubscription(reg)
-  if (!sub) {
-    sub = await reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: urlBase64ToUint8Array(publicKey),
-    })
-  }
+  const sub = await currentSubscription(reg)
   await postSubscription(sub, 'POST')
   setWebPushEnabled(true)
   return sub
@@ -142,7 +152,8 @@ export async function disableWebPush() {
   setWebPushEnabled(false)
 }
 
-/** Re-register an existing browser subscription with the server after login. */
+/** After sign-in: register this browser's subscription with the server again, renewing one that expired. Only where push was
+ * turned on and is still allowed; it never asks for permission. */
 export async function syncWebPushSubscription() {
   if (!isWebPushSupported() || !isWebPushEnabled()) return null
   if (notificationPermission() !== 'granted') {
@@ -151,12 +162,8 @@ export async function syncWebPushSubscription() {
   }
   const reg = await registerServiceWorker()
   if (!reg) return null
-  const sub = await getExistingSubscription(reg)
-  if (!sub) {
-    setWebPushEnabled(false)
-    return null
-  }
   try {
+    const sub = await currentSubscription(reg)
     await postSubscription(sub, 'POST')
     return sub
   } catch {

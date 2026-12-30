@@ -218,6 +218,21 @@ def status() -> dict[str, Any]:
     }
 
 
+def _signing_key(private_key: str) -> Any:
+    """The VAPID key as pywebpush can use it.
+
+    pywebpush reads a string as base64url (raw or DER). The key this server
+    generates is stored as PEM, which it cannot parse, so every push failed
+    before a request was made. The stored key itself stays as it is: replacing
+    it would invalidate every subscription made with its public half.
+    """
+    if "-----BEGIN" not in private_key:
+        return private_key
+    from py_vapid import Vapid02
+
+    return Vapid02.from_pem(private_key.encode("utf-8"))
+
+
 def _send_one(sub: dict[str, Any], payload: dict[str, Any], *, private_key: str) -> bool:
     from pywebpush import WebPushException, webpush
 
@@ -229,18 +244,20 @@ def _send_one(sub: dict[str, Any], payload: dict[str, Any], *, private_key: str)
         webpush(
             subscription_info=subscription_info,
             data=json.dumps(payload, separators=(",", ":")),
-            vapid_private_key=private_key,
+            vapid_private_key=_signing_key(private_key),
             vapid_claims={"sub": vapid_claims_email()},
         )
         return True
     except WebPushException as e:
-        status_code = getattr(e.response, "status_code", None) if e.response else None
+        # A requests.Response is falsy for 4xx/5xx, so test for None: "if e.response"
+        # hid every 404/410 and expired subscriptions were never removed.
+        status_code = e.response.status_code if e.response is not None else None
         if status_code in (404, 410):
             unregister_subscription(username=sub.get("username") or "", endpoint=sub["endpoint"])
-        logger.debug("web_push send failed (%s): %s", status_code, e)
+        logger.warning("web_push refused by the push service: status=%s", status_code)
         return False
     except Exception as e:
-        logger.debug("web_push send error: %s", e)
+        logger.warning("web_push could not be sent: %s", type(e).__name__)
         return False
 
 

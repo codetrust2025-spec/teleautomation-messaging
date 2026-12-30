@@ -119,6 +119,9 @@ async def _deliver_notification(body: "NotificationCommandV1") -> dict:
         out["attempted"] += 1
         try:
             ok = bool(web_push.send_to_user(username, title=body.title, body=body.body, tag=body.tag))
+            if not ok:
+                # Reported like a refused WhatsApp send, so an alert nobody got is retried.
+                out["errors"].append("push:refused")
         except Exception as exc:  # noqa: BLE001
             ok = False
             out["errors"].append(f"push:{type(exc).__name__}")

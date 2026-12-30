@@ -23,6 +23,7 @@ import { GlobalNotificationSounds } from './notifications/GlobalNotificationSoun
 import { IncomingCallModal } from './components/crm/IncomingCallModal.jsx'
 import { notifyIncomingCall, notifyCallEnded } from './notifications/notificationEvents.js'
 import { operationsUrl } from './config.js'
+import { syncWebPushSubscription } from './utils/webPush.js'
 
 const EMPTY_STATE = {
   account_info: {},
@@ -103,6 +104,10 @@ export default function App() {
     const timer = setInterval(refresh, 15000)
     return () => clearInterval(timer)
   }, [refresh])
+
+  useEffect(() => {
+    syncWebPushSubscription() // renews this browser's push subscription where it was turned on
+  }, [])
 
   useEffect(() => {
     const scheme = location.protocol === 'https:' ? 'wss' : 'ws'
